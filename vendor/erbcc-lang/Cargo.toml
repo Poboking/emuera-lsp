@@ -1,0 +1,13 @@
+[package]
+name = "erbcc-lang"
+version = "0.1.0"
+edition = "2021"
+description = "Emuera ERB 词法器与词表的最小 vendored 子集（源自 erbcc-rs，仅供 emuera-lsp 使用）"
+publish = false
+
+# 零外部依赖：上游 lexer.rs 的 serde derive 与 from_system 构造器已按语言服务需要裁剪，
+# 裁剪点均在本 crate 源码里就地注明。词法判据本体与 TSV 数据逐字来自上游。
+
+[lib]
+name = "erbcc_lang"
+path = "src/lib.rs"
