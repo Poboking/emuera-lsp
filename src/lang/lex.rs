@@ -245,16 +245,7 @@ fn reader_error_diag(e: &LexError, line_utf16_len: &impl Fn(u32) -> u32) -> Diag
     }
 }
 
-fn char_col_to_utf16(line: &str, char_col: usize) -> u32 {
-    let mut units = 0u32;
-    for (i, ch) in line.chars().enumerate() {
-        if i >= char_col {
-            break;
-        }
-        units += ch.len_utf16() as u32;
-    }
-    units
-}
+
 
 /// 从一条逻辑行里抽定义。`in_function` 决定 `#DIM` 是全局还是局部（见 [`VarScope`]）。
 fn collect_defs(

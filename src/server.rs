@@ -251,7 +251,11 @@ fn resolve_root(init: &InitializeParams) -> Option<PathBuf> {
             }
         }
     }
-    let p = init.root_uri.as_ref()?.to_file_path().ok()?;
+    // `root_uri` 在 LSP 3.17 起被 `workspaceFolders` 取代（lsp-types 标 deprecated），但仍有大量
+    // 客户端只发它 —— 保留这条兜底，并在类型层面显式允许。
+    #[allow(deprecated)]
+    let root = init.root_uri.as_ref()?;
+    let p = root.to_file_path().ok()?;
     crate::lang::config::ProjectConfig::detect(&p)
 }
 

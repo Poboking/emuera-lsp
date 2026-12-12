@@ -148,7 +148,7 @@ fn collect(ctx: &Ctx, pos: Position) -> Vec<CompletionItem> {
 
     let at_line_start = before.is_empty();
     let mut rank = 0u32;
-    let mut next_rank = |n: &mut u32| -> String {
+    let next_rank = |n: &mut u32| -> String {
         let s = format!("{n}");
         *n += 1;
         s
@@ -283,7 +283,7 @@ fn push_user_functions(ctx: &Ctx, out: &mut Vec<CompletionItem>, matches: &impl 
         .user_methods()
         .iter()
         .map(|s| s.as_str())
-        .filter(|n| matches(n.clone()) && seen.insert((*n).to_string()))
+        .filter(|n| matches(n) && seen.insert((*n).to_string()))
         .collect();
     names.sort_unstable();
     for n in names {
