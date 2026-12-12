@@ -1,0 +1,458 @@
+//! 导航与结构：定义、引用、重命名、文档符号、工作区符号、折叠、选择范围、高亮。
+//!
+//! 跨文件能力全部走 [`crate::lang::index::SymbolIndex`]；本文件内实体（`$` 标签、`#DIM`）
+//! 走 [`crate::lang::lex::FileAnalysis`]。位置一律经 [`crate::text`] 换算成 UTF-16。
+
+use lsp_types::{
+    DocumentHighlight, DocumentHighlightKind, DocumentSymbol, FoldingRange, FoldingRangeKind,
+    GotoDefinitionResponse, Location, LocationLink, Position, PrepareRenameResponse, Range,
+    SelectionRange, SymbolInformation, SymbolKind, TextEdit, Url, WorkspaceEdit,
+};
+
+use crate::features::Ctx;
+use crate::lang::lex::DefKind;
+use crate::text::word_at_bare;
+
+/// 光标处实体的规整名（大写）与原文。
+fn entity(ctx: &Ctx, pos: Position) -> Option<(String, String, (usize, usize))> {
+    let line = ctx.doc.line(pos.line)?;
+    let word = word_at_bare(line, pos.character)?;
+    if word.is_empty() {
+        return None;
+    }
+    let span = crate::text::word_span(line, pos.character)?;
+    Some((word.to_ascii_uppercase(), word.to_string(), span))
+}
+
+pub fn definition(ctx: &Ctx, pos: Position) -> Option<GotoDefinitionResponse> {
+    let line = ctx.doc.line(pos.line)?;
+    let (up, word, span) = entity(ctx, pos)?;
+    let origin = crate::text::range_in_line(line, pos.line, span.0, span.1);
+
+    // 1) `$` 跳转标签：只在本文件
+    if line[..span.0].trim_end().ends_with('$') {
+        if let Some(d) = ctx.analysis.defs.iter().find(|d| {
+            d.kind == DefKind::GotoLabel && d.name.eq_ignore_ascii_case(&word)
+        }) {
+            let target_line = ctx.doc.line(d.decl_line)?;
+            return Some(GotoDefinitionResponse::Scalar(Location {
+                uri: ctx.doc.uri.clone(),
+                range: crate::text::range_in_line(target_line, d.decl_line, d.start, d.end),
+            }));
+        }
+    }
+
+    // 2) `#DIM` 变量：本文件
+    if let Some(d) = ctx.analysis.variables().find(|d| d.name.eq_ignore_ascii_case(&word)) {
+        let target_line = ctx.doc.line(d.decl_line)?;
+        return Some(GotoDefinitionResponse::Scalar(Location {
+            uri: ctx.doc.uri.clone(),
+            range: crate::text::range_in_line(target_line, d.decl_line, d.start, d.end),
+        }));
+    }
+
+    // 3) 全局函数：项目索引（可能多处定义 —— 全给，客户端自己排）
+    let defs = ctx.index.definitions(&up);
+    if !defs.is_empty() {
+        let links: Vec<LocationLink> = defs
+            .iter()
+            .filter_map(|(uri, d)| {
+                let target = target_range_for(ctx, uri, d.decl_line, d.start, d.end)?;
+                Some(LocationLink {
+                    origin_selection_range: Some(origin),
+                    target_uri: uri.clone(),
+                    target_range: target,
+                    target_selection_range: target,
+                })
+            })
+            .collect();
+        if !links.is_empty() {
+            return Some(GotoDefinitionResponse::Link(links));
+        }
+    }
+
+    // 4) 本文件里的定义（索引还没建时也能用）
+    if let Some(d) = ctx.analysis.find_def(&up) {
+        let target_line = ctx.doc.line(d.decl_line)?;
+        return Some(GotoDefinitionResponse::Scalar(Location {
+            uri: ctx.doc.uri.clone(),
+            range: crate::text::range_in_line(target_line, d.decl_line, d.start, d.end),
+        }));
+    }
+    None
+}
+
+/// 目标文件的 range：同文件直接用当前文档，跨文件读盘算行索引（索引里只有行号）。
+fn target_range_for(ctx: &Ctx, uri: &Url, line: u32, start: usize, end: usize) -> Option<Range> {
+    if uri == &ctx.doc.uri {
+        let text = ctx.doc.line(line)?;
+        return Some(crate::text::range_in_line(text, line, start, end));
+    }
+    let path = uri.to_file_path().ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    let text = erbcc_rs::logical::decode_bytes(&bytes);
+    let index = crate::text::LineIndex::new(&text);
+    let line_text = index.line_text(&text, line)?;
+    Some(crate::text::range_in_line(line_text, line, start, end))
+}
+
+pub fn references(ctx: &Ctx, pos: Position, include_declaration: bool) -> Vec<Location> {
+    let Some((up, _, _)) = entity(ctx, pos) else { return Vec::new() };
+    let mut out = Vec::new();
+
+    if include_declaration {
+        for (uri, d) in ctx.index.definitions(&up) {
+            if let Some(r) = target_range_for(ctx, uri, d.decl_line, d.start, d.end) {
+                out.push(Location { uri: uri.clone(), range: r });
+            }
+        }
+        if out.is_empty() {
+            if let Some(d) = ctx.analysis.find_def(&up) {
+                if let Some(line) = ctx.doc.line(d.decl_line) {
+                    out.push(Location {
+                        uri: ctx.doc.uri.clone(),
+                        range: crate::text::range_in_line(line, d.decl_line, d.start, d.end),
+                    });
+                }
+            }
+        }
+    }
+
+    for (uri, c) in ctx.index.references(&up) {
+        if let Some(r) = target_range_for(ctx, &uri, c.line, c.start, c.end) {
+            out.push(Location { uri, range: r });
+        }
+    }
+    // 当前文档里索引还没收录的引用（刚打开、索引未建）
+    let cur = ctx.doc.uri.clone();
+    for c in &ctx.analysis.calls {
+        if c.name.eq_ignore_ascii_case(&up) {
+            if let Some(line) = ctx.doc.line(c.line) {
+                let loc = Location {
+                    uri: cur.clone(),
+                    range: crate::text::range_in_line(line, c.line, c.start, c.end),
+                };
+                if !out.iter().any(|l| l.uri == loc.uri && l.range == loc.range) {
+                    out.push(loc);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn document_highlight(ctx: &Ctx, pos: Position) -> Vec<DocumentHighlight> {
+    let Some((up, _, _)) = entity(ctx, pos) else { return Vec::new() };
+    let mut out = Vec::new();
+    for c in &ctx.analysis.calls {
+        if c.name.eq_ignore_ascii_case(&up) {
+            if let Some(line) = ctx.doc.line(c.line) {
+                out.push(DocumentHighlight {
+                    range: crate::text::range_in_line(line, c.line, c.start, c.end),
+                    kind: Some(DocumentHighlightKind::TEXT),
+                });
+            }
+        }
+    }
+    for d in ctx.analysis.defs.iter().filter(|d| d.name.eq_ignore_ascii_case(&up)) {
+        if let Some(line) = ctx.doc.line(d.decl_line) {
+            out.push(DocumentHighlight {
+                range: crate::text::range_in_line(line, d.decl_line, d.start, d.end),
+                kind: Some(DocumentHighlightKind::WRITE),
+            });
+        }
+    }
+    out
+}
+
+pub fn prepare_rename(ctx: &Ctx, pos: Position) -> Option<PrepareRenameResponse> {
+    let line = ctx.doc.line(pos.line)?;
+    let (_, _, span) = entity(ctx, pos)?;
+    Some(PrepareRenameResponse::Range(crate::text::range_in_line(line, pos.line, span.0, span.1)))
+}
+
+/// 重命名：全局函数改索引里的定义与全部调用点；`#DIM` 变量只改本文件。
+pub fn rename(ctx: &Ctx, pos: Position, new_name: &str) -> Option<WorkspaceEdit> {
+    if new_name.is_empty() || new_name.chars().any(|c| erbcc_rs::lexer::is_identifier_terminator(c)) {
+        return None;
+    }
+    let (up, _word, _) = entity(ctx, pos)?;
+    let mut changes: std::collections::HashMap<Url, Vec<TextEdit>> = Default::default();
+
+    let is_global = !ctx.index.definitions(&up).is_empty();
+    if is_global {
+        for (uri, d) in ctx.index.definitions(&up) {
+            if let Some(range) = target_range_for(ctx, uri, d.decl_line, d.start, d.end) {
+                changes
+                    .entry(uri.clone())
+                    .or_default()
+                    .push(TextEdit { range, new_text: new_name.to_string() });
+            }
+        }
+        for (uri, c) in ctx.index.references(&up) {
+            if let Some(range) = target_range_for(ctx, &uri, c.line, c.start, c.end) {
+                changes
+                    .entry(uri)
+                    .or_default()
+                    .push(TextEdit { range, new_text: new_name.to_string() });
+            }
+        }
+    }
+
+    // 当前文档token级兜底（`$` 标签、`#DIM` 变量、索引未建时的函数）
+    let cur = ctx.doc.uri.clone();
+    let mut local_hits = 0usize;
+    for d in ctx.analysis.defs.iter().filter(|d| d.name.eq_ignore_ascii_case(&up)) {
+        if let Some(line) = ctx.doc.line(d.decl_line) {
+            changes.entry(cur.clone()).or_default().push(TextEdit {
+                range: crate::text::range_in_line(line, d.decl_line, d.start, d.end),
+                new_text: new_name.to_string(),
+            });
+            local_hits += 1;
+        }
+    }
+    for c in ctx.analysis.calls.iter().filter(|c| c.name.eq_ignore_ascii_case(&up)) {
+        if let Some(line) = ctx.doc.line(c.line) {
+            changes.entry(cur.clone()).or_default().push(TextEdit {
+                range: crate::text::range_in_line(line, c.line, c.start, c.end),
+                new_text: new_name.to_string(),
+            });
+            local_hits += 1;
+        }
+    }
+    if !is_global && local_hits == 0 {
+        return None;
+    }
+    // 同名同位置的编辑去重（索引与现场分析可能都命中）
+    for edits in changes.values_mut() {
+        edits.sort_by_key(|e| (e.range.start.line, e.range.start.character));
+        edits.dedup_by(|a, b| a.range == b.range);
+    }
+    Some(WorkspaceEdit { changes: Some(changes), ..Default::default() })
+}
+
+/// 文档符号：`@函数` 为父，其后的 `#DIM`/`#DEFINE` 为子（ERB 的声明总是紧跟在函数头之后）。
+pub fn document_symbols(ctx: &Ctx) -> Vec<DocumentSymbol> {
+    let mut out: Vec<DocumentSymbol> = Vec::new();
+    let mut children: Vec<DocumentSymbol> = Vec::new();
+    let mut current: Option<usize> = None;
+
+    for d in &ctx.analysis.defs {
+        let Some(line_text) = ctx.doc.line(d.decl_line) else { continue };
+        let range = crate::text::range_in_line(line_text, d.decl_line, d.start, d.end);
+        let (kind, detail) = match d.kind {
+            DefKind::Function => (SymbolKind::FUNCTION, prototype(d)),
+            DefKind::GotoLabel => (SymbolKind::KEY, format!("${}", d.name)),
+            DefKind::FunctionProto => (SymbolKind::INTERFACE, prototype(d)),
+            DefKind::Variable => (SymbolKind::VARIABLE, format!("#DIM {}", d.name)),
+            DefKind::Macro => (SymbolKind::CONSTANT, format!("#DEFINE {}", d.name)),
+            DefKind::Directive => (SymbolKind::NULL, d.name.clone()),
+        };
+        let sym = DocumentSymbol {
+            name: d.name.clone(),
+            detail: Some(detail),
+            kind,
+            tags: None,
+            #[allow(deprecated)]
+            deprecated: None,
+            range,
+            selection_range: range,
+            children: None,
+        };
+        match d.kind {
+            DefKind::Function | DefKind::FunctionProto => {
+                if let Some(i) = current.take() {
+                    out[i].children = Some(std::mem::take(&mut children));
+                }
+                out.push(sym);
+                current = Some(out.len() - 1);
+            }
+            _ => {
+                if current.is_some() {
+                    children.push(sym);
+                } else {
+                    out.push(sym);
+                }
+            }
+        }
+    }
+    if let Some(i) = current {
+        out[i].children = Some(children);
+    }
+    out
+}
+
+fn prototype(d: &crate::lang::lex::Definition) -> String {
+    if d.params.is_empty() {
+        format!("@{}", d.name)
+    } else {
+        format!("@{}({})", d.name, d.params.join(", "))
+    }
+}
+
+pub fn workspace_symbols(ctx: &Ctx, query: &str) -> Vec<SymbolInformation> {
+    let mut out = Vec::new();
+    for (uri, d) in ctx.index.search(query, 200) {
+        let Some(range) = target_range_for(ctx, &uri, d.decl_line, d.start, d.end) else { continue };
+        out.push(SymbolInformation {
+            name: d.name.clone(),
+            kind: SymbolKind::FUNCTION,
+            tags: None,
+            #[allow(deprecated)]
+            deprecated: None,
+            location: Location { uri: uri.clone(), range },
+            container_name: Some(uri.path().rsplit('/').next().unwrap_or_default().to_string()),
+        });
+    }
+    out
+}
+
+/// 折叠：函数体（`@NAME` → 下一个 `@`/`#`行之前）、`[SKIPSTART]..[SKIPEND]`、连续注释块。
+pub fn folding_ranges(ctx: &Ctx) -> Vec<FoldingRange> {
+    let mut out = Vec::new();
+    let count = ctx.doc.line_count();
+    let mut func_start: Option<(u32, String)> = None;
+    let mut skip_start: Option<u32> = None;
+    let mut comment_start: Option<u32> = None;
+
+    for line_no in 0..count {
+        let Some(text) = ctx.doc.line(line_no) else { continue };
+        let t = text.trim_start();
+
+        if let Some(s) = skip_start {
+            if t.starts_with("[SKIPEND]") {
+                out.push(FoldingRange {
+                    start_line: s,
+                    start_character: None,
+                    end_line: line_no,
+                    end_character: None,
+                    kind: Some(FoldingRangeKind::Region),
+                    collapsed_text: Some("[SKIPSTART] … [SKIPEND]".into()),
+                });
+                skip_start = None;
+            }
+            continue;
+        }
+        if t.starts_with("[SKIPSTART]") {
+            skip_start = Some(line_no);
+            continue;
+        }
+
+        let is_comment = t.starts_with(';') && !t.is_empty();
+        if is_comment {
+            if comment_start.is_none() {
+                comment_start = Some(line_no);
+            }
+        } else if let Some(s) = comment_start.take() {
+            if line_no > s + 1 {
+                out.push(FoldingRange {
+                    start_line: s,
+                    start_character: None,
+                    end_line: line_no - 1,
+                    end_character: None,
+                    kind: Some(FoldingRangeKind::Comment),
+                    collapsed_text: None,
+                });
+            }
+        }
+
+        if let Some((start, name)) = func_start.take() {
+            if t.starts_with('@') || t.starts_with('#') {
+                if line_no > start + 1 {
+                    out.push(FoldingRange {
+                        start_line: start,
+                        start_character: None,
+                        end_line: line_no - 1,
+                        end_character: None,
+                        kind: Some(FoldingRangeKind::Region),
+                        collapsed_text: Some(format!("@{name} …")),
+                    });
+                }
+                if t.starts_with('@') {
+                    func_start = Some((line_no, t.trim_start_matches('@').to_string()));
+                }
+            } else {
+                func_start = Some((start, name));
+            }
+        } else if t.starts_with('@') {
+            func_start = Some((line_no, t.trim_start_matches('@').to_string()));
+        }
+    }
+
+    if let Some((start, name)) = func_start {
+        if count > start + 1 {
+            out.push(FoldingRange {
+                start_line: start,
+                start_character: None,
+                end_line: count - 1,
+                end_character: None,
+                kind: Some(FoldingRangeKind::Region),
+                collapsed_text: Some(format!("@{name} …")),
+            });
+        }
+    }
+    if let Some(s) = skip_start {
+        out.push(FoldingRange {
+            start_line: s,
+            start_character: None,
+            end_line: count.saturating_sub(1),
+            end_character: None,
+            kind: Some(FoldingRangeKind::Region),
+            collapsed_text: Some("[SKIPSTART]".into()),
+        });
+    }
+    out
+}
+
+/// 选择范围：词 → 行 → 所在函数 → 全文。
+pub fn selection_range(ctx: &Ctx, pos: Position) -> Option<SelectionRange> {
+    let line = ctx.doc.line(pos.line)?;
+    let span = crate::text::word_span(line, pos.character);
+    let word_range = span.map(|(s, e)| crate::text::range_in_line(line, pos.line, s, e));
+    let line_range = Range {
+        start: Position { line: pos.line, character: 0 },
+        end: Position { line: pos.line, character: crate::text::utf16_len(line) },
+    };
+
+    // 所在函数：向上找最近一个 `@`
+    let mut func_start = 0u32;
+    for l in (0..=pos.line).rev() {
+        if let Some(t) = ctx.doc.line(l) {
+            if t.trim_start().starts_with('@') {
+                func_start = l;
+                break;
+            }
+        }
+    }
+    let func_end = (func_start + 1..ctx.doc.line_count())
+        .find(|&l| ctx.doc.line(l).map(|t| t.trim_start().starts_with('@')).unwrap_or(false))
+        .map(|l| l - 1)
+        .unwrap_or_else(|| ctx.doc.line_count().saturating_sub(1));
+    let func_range = Range {
+        start: Position { line: func_start, character: 0 },
+        end: Position { line: func_end, character: crate::text::utf16_len(ctx.doc.line(func_end).unwrap_or("")) },
+    };
+    let doc_range = Range {
+        start: Position { line: 0, character: 0 },
+        end: Position {
+            line: ctx.doc.line_count().saturating_sub(1),
+            character: crate::text::utf16_len(
+                ctx.doc.line(ctx.doc.line_count().saturating_sub(1)).unwrap_or(""),
+            ),
+        },
+    };
+
+    let mut sel = SelectionRange { range: doc_range, parent: None };
+    if func_range != doc_range {
+        sel = SelectionRange { range: func_range, parent: Some(Box::new(sel)) };
+    }
+    if line_range != func_range {
+        sel = SelectionRange { range: line_range, parent: Some(Box::new(sel)) };
+    }
+    if let Some(w) = word_range {
+        if w != line_range {
+            sel = SelectionRange { range: w, parent: Some(Box::new(sel)) };
+        }
+    }
+    Some(sel)
+}

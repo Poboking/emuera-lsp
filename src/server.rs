@@ -1,0 +1,707 @@
+//! LSP 主循环 —— 单线程状态机 + 后台索引线程 + 去抖诊断。
+//!
+//! 为什么不用 `tower-lsp`：它的 `LanguageServer` trait 把每个请求塞进自己的线程池，我们拿不到
+//! 请求取消、也没法把「编辑 → 去抖 → 诊断」这条时序握在手里。这里用 rust-analyzer 同款
+//! `lsp-server` 传输层，主循环自己调度的好处是：
+//! - **去抖**：连续按键只在最后一个事件后 `debounce_ms` 才跑诊断（默认 120 ms）；
+//! - **取消**：文档版本一变，上一轮的诊断结果直接丢弃（版本号即令牌）；
+//! - **不阻塞**：项目索引在后台线程建，建完热替换；期间编辑器照常可用。
+//!
+//! 所有 handler 都是纯函数（[`crate::features`]），本文件只做「取快照 → 调 handler → 回包」。
+
+use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
+use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
+use lsp_types::{
+    CompletionParams, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
+    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentHighlightParams,
+    DocumentSymbolParams, DocumentSymbolResponse, FoldingRangeParams, GotoDefinitionParams,
+    HoverParams, InitializeParams, InitializeResult, Position, PublishDiagnosticsParams,
+    ReferenceParams, RenameParams, SelectionRange, SelectionRangeParams, SemanticTokensParams,
+    SemanticTokensResult, ServerCapabilities, ServerInfo, SignatureHelpParams,
+    TextDocumentPositionParams, Url, WorkspaceSymbolParams,
+};
+use rustc_hash::FxHashSet;
+use std::sync::RwLock;
+
+use crate::analyze::AnalysisCache;
+use crate::doc::{DocStore, Document};
+use crate::features::{actions, completion, hover, nav, semantic, Ctx};
+use crate::lang::index::SymbolIndex;
+use crate::lang::lex::FileAnalysis;
+use crate::lang::LangHost;
+use crate::{SERVER_NAME, SERVER_VERSION};
+
+/// 编辑器事件（LSP 消息之外的内部事件）。
+enum Event {
+    /// 一条 LSP 消息
+    Lsp(Message),
+    /// 后台索引建好
+    Index(Box<SymbolIndex>),
+    /// 后台索引进度
+    IndexProgress(usize, usize),
+}
+
+struct World {
+    sender: Sender<Message>,
+    /// 内部事件通道（后台索引回灌）
+    event_tx: Sender<Event>,
+    host: Arc<LangHost>,
+    docs: DocStore,
+    cache: AnalysisCache,
+    index: Arc<RwLock<SymbolIndex>>,
+    dirty: FxHashSet<Url>,
+    diag_due: Option<Instant>,
+    debounce: Duration,
+    root: Option<PathBuf>,
+    index_inflight: bool,
+    shutdown: bool,
+}
+
+/// 入口：跑 stdio 服务直到 `exit`。
+pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (connection, io_threads) = Connection::stdio();
+    let (id, init_value) = connection.initialize_start()?;
+    let init: InitializeParams = serde_json::from_value(init_value)?;
+
+    let root = resolve_root(&init);
+    let host = Arc::new(match &root {
+        Some(r) => LangHost::with_project(r),
+        None => LangHost::without_project(),
+    });
+    let debounce = Duration::from_millis(settings_debounce(&init));
+
+    let result = InitializeResult {
+        capabilities: capabilities(),
+        server_info: Some(ServerInfo {
+            name: SERVER_NAME.to_string(),
+            version: Some(SERVER_VERSION.to_string()),
+        }),
+    };
+    connection.initialize_finish(id, serde_json::to_value(result)?)?;
+
+    let (tx, rx) = unbounded::<Event>();
+    spawn_lsp_reader(connection.receiver.clone(), tx.clone());
+
+    let mut world = World {
+        sender: connection.sender.clone(),
+        event_tx: tx.clone(),
+        host: host.clone(),
+        docs: DocStore::default(),
+        cache: AnalysisCache::default(),
+        index: Arc::new(RwLock::new(SymbolIndex::empty())),
+        dirty: FxHashSet::default(),
+        diag_due: None,
+        debounce,
+        root: root.clone(),
+        index_inflight: false,
+        shutdown: false,
+    };
+
+    if let Some(r) = &root {
+        log_message(
+            &world.sender,
+            lsp_types::MessageType::INFO,
+            &format!(
+                "{SERVER_NAME} {SERVER_VERSION} 启动 · {} · {}",
+                r.display(),
+                host.lexer_note()
+            ),
+        );
+        spawn_indexer(host.clone(), r.clone(), tx.clone(), world.sender.clone());
+        world.index_inflight = true;
+    } else {
+        log_message(
+            &world.sender,
+            lsp_types::MessageType::INFO,
+            &format!("{SERVER_NAME} {SERVER_VERSION} 启动 · 未找到项目根（ERB/ 或 CSV/）"),
+        );
+    }
+
+    loop {
+        let timeout = world.diag_due.map(|d| d.saturating_duration_since(Instant::now()));
+        let ev = match timeout {
+            Some(t) => match rx.recv_timeout(t) {
+                Ok(e) => Some(e),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match rx.recv() {
+                Ok(e) => Some(e),
+                Err(_) => break,
+            },
+        };
+
+        match ev {
+            Some(Event::Lsp(msg)) => {
+                if !handle_message(&mut world, msg) {
+                    break;
+                }
+            }
+            Some(Event::IndexProgress(done, total)) => {
+                if done == total || done % 512 == 0 {
+                    log_message(
+                        &world.sender,
+                        lsp_types::MessageType::INFO,
+                        &format!("索引进度 {done}/{total}"),
+                    );
+                }
+            }
+            Some(Event::Index(idx)) => {
+                let stats = idx.stats();
+                *world.index.write().unwrap() = *idx;
+                world.index_inflight = false;
+                // 用户方法表变了 ⇒ 全部打开的文档要重算（诊断口径随之变）。
+                world.cache.clear();
+                for doc in world.docs.iter() {
+                    world.dirty.insert(doc.uri.clone());
+                }
+                world.diag_due = Some(Instant::now());
+                log_message(
+                    &world.sender,
+                    lsp_types::MessageType::INFO,
+                    &format!(
+                        "索引就绪：{} 个文件 · {} 条定义 · {} 个用户函数",
+                        stats.files, stats.definitions, stats.user_methods
+                    ),
+                );
+            }
+            None => {}
+        }
+
+        if world.shutdown {
+            break;
+        }
+        // 去抖到期：跑脏文档的诊断
+        if world.diag_due.map(|d| Instant::now() >= d).unwrap_or(false) {
+            flush_diagnostics(&mut world);
+        }
+    }
+
+    drop(world.sender);
+    io_threads.join()?;
+    Ok(())
+}
+
+fn capabilities() -> ServerCapabilities {
+    use lsp_types::*;
+    ServerCapabilities {
+        position_encoding: Some(PositionEncodingKind::UTF16),
+        text_document_sync: Some(TextDocumentSyncCapability::Options(TextDocumentSyncOptions {
+            open_close: Some(true),
+            change: Some(TextDocumentSyncKind::INCREMENTAL),
+            save: Some(TextDocumentSyncSaveOptions::Supported(true)),
+            ..Default::default()
+        })),
+        completion_provider: Some(CompletionOptions {
+            trigger_characters: Some(vec![
+                "@".into(), "#".into(), ":".into(), "%".into(), "$".into(), " ".into(),
+            ]),
+            resolve_provider: Some(false),
+            ..Default::default()
+        }),
+        hover_provider: Some(HoverProviderCapability::Simple(true)),
+        definition_provider: Some(OneOf::Left(true)),
+        references_provider: Some(OneOf::Left(true)),
+        document_highlight_provider: Some(OneOf::Left(true)),
+        document_symbol_provider: Some(OneOf::Left(true)),
+        workspace_symbol_provider: Some(OneOf::Left(true)),
+        rename_provider: Some(OneOf::Right(RenameOptions {
+            prepare_provider: Some(true),
+            work_done_progress_options: Default::default(),
+        })),
+        folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
+        selection_range_provider: Some(SelectionRangeProviderCapability::Simple(true)),
+        signature_help_provider: Some(SignatureHelpOptions {
+            trigger_characters: Some(vec!["(".into(), ",".into()]),
+            retrigger_characters: Some(vec![",".into()]),
+            ..Default::default()
+        }),
+        semantic_tokens_provider: Some(
+            SemanticTokensServerCapabilities::SemanticTokensOptions(SemanticTokensOptions {
+                legend: semantic::legend(),
+                full: Some(SemanticTokensFullOptions::Bool(true)),
+                range: Some(false),
+                ..Default::default()
+            }),
+        ),
+        code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
+        workspace: Some(WorkspaceServerCapabilities {
+            workspace_folders: Some(WorkspaceFoldersServerCapabilities {
+                supported: Some(true),
+                change_notifications: Some(OneOf::Left(true)),
+            }),
+            file_operations: None,
+        }),
+        ..Default::default()
+    }
+}
+
+fn resolve_root(init: &InitializeParams) -> Option<PathBuf> {
+    if let Some(folders) = &init.workspace_folders {
+        for f in folders {
+            if let Ok(p) = f.uri.to_file_path() {
+                if let Some(root) = crate::lang::config::ProjectConfig::detect(&p) {
+                    return Some(root);
+                }
+            }
+        }
+    }
+    let p = init.root_uri.as_ref()?.to_file_path().ok()?;
+    crate::lang::config::ProjectConfig::detect(&p)
+}
+
+fn settings_debounce(init: &InitializeParams) -> u64 {
+    init.initialization_options
+        .as_ref()
+        .and_then(|o| o.get("debounceMs"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(120)
+        .clamp(10, 2000)
+}
+
+fn spawn_lsp_reader(rx: Receiver<Message>, tx: Sender<Event>) {
+    std::thread::Builder::new()
+        .name("lsp-reader".into())
+        .spawn(move || {
+            for msg in rx {
+                if tx.send(Event::Lsp(msg)).is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("spawn lsp-reader");
+}
+
+fn spawn_indexer(host: Arc<LangHost>, root: PathBuf, tx: Sender<Event>, sender: Sender<Message>) {
+    std::thread::Builder::new()
+        .name("indexer".into())
+        .spawn(move || {
+            let (ptx, prx) = bounded::<(usize, usize)>(64);
+            let txc = tx.clone();
+            let fwd = std::thread::spawn(move || {
+                for (done, total) in prx {
+                    if txc.send(Event::IndexProgress(done, total)).is_err() {
+                        break;
+                    }
+                }
+            });
+            let idx = {
+                let report = |done: usize, total: usize| {
+                    let _ = ptx.send((done, total));
+                };
+                SymbolIndex::build(&host, &root, &report)
+            };
+            drop(ptx);
+            let _ = fwd.join();
+            let _ = sender;
+            let _ = tx.send(Event::Index(Box::new(idx)));
+        })
+        .expect("spawn indexer");
+}
+
+// ---------------------------------------------------------------------------
+// 消息分发
+// ---------------------------------------------------------------------------
+
+/// 返回 `false` 表示收到 `exit`，主循环该收工。
+fn handle_message(world: &mut World, msg: Message) -> bool {
+    match msg {
+        Message::Request(req) => {
+            if req.method == "shutdown" {
+                respond(world, req.id, serde_json::Value::Null);
+                world.shutdown = false; // 真退出由 exit 通知决定
+                return true;
+            }
+            handle_request(world, req);
+            true
+        }
+        Message::Notification(note) => {
+            if note.method == "exit" {
+                world.shutdown = true;
+                return false;
+            }
+            handle_notification(world, note);
+            true
+        }
+        Message::Response(_) => true,
+    }
+}
+
+fn handle_request(world: &mut World, req: Request) {
+    let method = req.method.clone();
+    let id = req.id.clone();
+    let params = req.params;
+
+    // 每个请求都可能 panic（不该发生，但 LSP 语境下让整个服务挂掉更糟）；
+    // 用 catch_unwind 兜住并回错误，编辑器保持可用。
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| dispatch_request(world, &method, params)));
+
+    match result {
+        Ok(Ok(value)) => respond(world, id, value),
+        Ok(Err(err)) => respond_err(world, id, err.0, err.1),
+        Err(panic) => {
+            let msg = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".into());
+            log_message(&world.sender, lsp_types::MessageType::ERROR, &format!("{method} panic: {msg}"));
+            respond_err(world, id, ErrorCode::InternalError as i32, msg);
+        }
+    }
+}
+
+type RpcResult = Result<serde_json::Value, (i32, String)>;
+
+fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) -> RpcResult {
+    match method {
+        "textDocument/completion" => {
+            let p: CompletionParams = parse(params)?;
+            with_ctx(world, &p.text_document_position.text_document.uri, |ctx| {
+                completion::completion(ctx, p.text_document_position.position)
+            })
+        }
+        "textDocument/hover" => {
+            let p: HoverParams = parse(params)?;
+            with_ctx(world, &p.text_document_position_params.text_document.uri, |ctx| {
+                hover::hover(ctx, p.text_document_position_params.position)
+            })
+        }
+        "textDocument/signatureHelp" => {
+            let p: SignatureHelpParams = parse(params)?;
+            with_ctx(world, &p.text_document_position_params.text_document.uri, |ctx| {
+                completion::signature_help(ctx, p.text_document_position_params.position)
+            })
+        }
+        "textDocument/definition" => {
+            let p: GotoDefinitionParams = parse(params)?;
+            with_ctx(world, &p.text_document_position_params.text_document.uri, |ctx| {
+                nav::definition(ctx, p.text_document_position_params.position)
+            })
+        }
+        "textDocument/references" => {
+            let p: ReferenceParams = parse(params)?;
+            with_ctx(world, &p.text_document_position.text_document.uri, |ctx| {
+                nav::references(ctx, p.text_document_position.position, p.context.include_declaration)
+            })
+        }
+        "textDocument/documentHighlight" => {
+            let p: DocumentHighlightParams = parse(params)?;
+            with_ctx(world, &p.text_document_position_params.text_document.uri, |ctx| {
+                nav::document_highlight(ctx, p.text_document_position_params.position)
+            })
+        }
+        "textDocument/prepareRename" => {
+            let p: TextDocumentPositionParams = parse(params)?;
+            with_ctx(world, &p.text_document.uri, |ctx| nav::prepare_rename(ctx, p.position))
+        }
+        "textDocument/rename" => {
+            let p: RenameParams = parse(params)?;
+            with_ctx(world, &p.text_document_position.text_document.uri, |ctx| {
+                nav::rename(ctx, p.text_document_position.position, &p.new_name)
+            })
+        }
+        "textDocument/documentSymbol" => {
+            let p: DocumentSymbolParams = parse(params)?;
+            with_ctx(world, &p.text_document.uri, |ctx| {
+                DocumentSymbolResponse::Nested(nav::document_symbols(ctx))
+            })
+        }
+        "workspace/symbol" => {
+            let p: WorkspaceSymbolParams = parse(params)?;
+            let empty = Document::new(
+                Url::parse("file:///__none__.erb")
+                    .map_err(|e| (ErrorCode::InternalError as i32, e.to_string()))?,
+                0,
+                "erb".into(),
+                String::new(),
+            );
+            let analysis = FileAnalysis::default();
+            let index = world.index.read().unwrap();
+            let ctx = Ctx::new(&world.host, &index, &empty, &analysis);
+            to_value(nav::workspace_symbols(&ctx, &p.query))
+        }
+        "textDocument/semanticTokens/full" => {
+            let p: SemanticTokensParams = parse(params)?;
+            with_ctx(world, &p.text_document.uri, |ctx| {
+                SemanticTokensResult::Tokens(semantic::full(ctx))
+            })
+        }
+        "textDocument/foldingRange" => {
+            let p: FoldingRangeParams = parse(params)?;
+            with_ctx(world, &p.text_document.uri, |ctx| nav::folding_ranges(ctx))
+        }
+        "textDocument/selectionRange" => {
+            let p: SelectionRangeParams = parse(params)?;
+            with_ctx(world, &p.text_document.uri, |ctx| {
+                p.positions
+                    .iter()
+                    .filter_map(|pos| nav::selection_range(ctx, *pos))
+                    .collect::<Vec<SelectionRange>>()
+            })
+        }
+        "textDocument/codeAction" => {
+            let uri = params
+                .get("textDocument")
+                .and_then(|t| t.get("uri"))
+                .and_then(|u| u.as_str())
+                .and_then(|s| Url::parse(s).ok())
+                .ok_or_else(|| (ErrorCode::InvalidParams as i32, "codeAction 缺 textDocument".into()))?;
+            let range: lsp_types::Range = serde_json::from_value(
+                params
+                    .get("range")
+                    .cloned()
+                    .ok_or_else(|| (ErrorCode::InvalidParams as i32, "codeAction 缺 range".into()))?,
+            )
+            .map_err(|e| (ErrorCode::InvalidParams as i32, e.to_string()))?;
+            let diags: Vec<lsp_types::Diagnostic> = params
+                .get("context")
+                .and_then(|c| c.get("diagnostics"))
+                .and_then(|d| serde_json::from_value(d.clone()).ok())
+                .unwrap_or_default();
+            with_ctx(world, &uri, |ctx| actions::code_actions(ctx, range, &diags))
+        }
+        _ => Err((ErrorCode::MethodNotFound as i32, format!("未实现的方法：{method}"))),
+    }
+}
+
+/// 取「文档 + 分析 + 索引」快照后运行能力实现。
+///
+/// 为什么要有这层壳：`RwLock::read()` 的 guard 是临时值，`Ctx` 借它 —— 直接把
+/// `&world.index.read().unwrap()` 塞进 `Ctx::new` 会得到一片 E0716。这里把 guard 绑定到
+/// 局部变量，生命周期问题只在这一处解决。
+fn with_ctx<R: serde::Serialize>(
+    world: &mut World,
+    uri: &Url,
+    f: impl FnOnce(&Ctx) -> R,
+) -> RpcResult {
+    let (doc, analysis) = snapshot(world, uri)?;
+    let index = world.index.read().unwrap();
+    let ctx = Ctx::new(&world.host, &index, &doc, &analysis);
+    to_value(f(&ctx))
+}
+fn parse<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Result<T, (i32, String)> {
+    serde_json::from_value(v).map_err(|e| (ErrorCode::InvalidParams as i32, e.to_string()))
+}
+
+fn to_value<T: serde::Serialize>(v: T) -> RpcResult {
+    serde_json::to_value(v).map_err(|e| (ErrorCode::InternalError as i32, e.to_string()))
+}
+
+/// 取「文档 + 分析」快照：文档必须已打开，分析走缓存。
+fn snapshot(world: &mut World, uri: &Url) -> Result<(Document, Arc<FileAnalysis>), (i32, String)> {
+    let doc = world
+        .docs
+        .get(uri)
+        .cloned()
+        .ok_or_else(|| (ErrorCode::InvalidParams as i32, format!("文档未打开：{uri}")))?;
+    let analysis = {
+        let index = world.index.read().unwrap();
+        world.cache.get_or_analyze(&world.host, &index, &doc)
+    };
+    Ok((doc, analysis))
+}
+
+fn handle_notification(world: &mut World, note: Notification) {
+    match note.method.as_str() {
+        "textDocument/didOpen" => {
+            if let Ok(p) = serde_json::from_value::<DidOpenTextDocumentParams>(note.params) {
+                let doc = Document::new(
+                    p.text_document.uri.clone(),
+                    p.text_document.version,
+                    p.text_document.language_id,
+                    p.text_document.text,
+                );
+                world.cache.invalidate(&doc.uri);
+                world.docs.open(doc.clone());
+                world.dirty.insert(doc.uri);
+                world.diag_due = Some(Instant::now());
+            }
+        }
+        "textDocument/didChange" => {
+            if let Ok(p) = serde_json::from_value::<DidChangeTextDocumentParams>(note.params) {
+                let uri = p.text_document.uri.clone();
+                if let Some(doc) = world.docs.get_mut(&uri) {
+                    doc.apply(p.text_document.version, &p.content_changes);
+                    world.cache.invalidate(&uri);
+                    world.dirty.insert(uri);
+                    world.diag_due = Some(Instant::now() + world.debounce);
+                }
+            }
+        }
+        "textDocument/didSave" => {
+            if let Ok(p) = serde_json::from_value::<DidSaveTextDocumentParams>(note.params) {
+                let uri = p.text_document.uri;
+                // 保存后索引里的调用点会变：把这个文件重新并入索引（不重建全项目）。
+                if let Some(doc) = world.docs.get(&uri).cloned() {
+                    let analysis = {
+                        let index = world.index.read().unwrap();
+                        world.cache.get_or_analyze(&world.host, &index, &doc)
+                    };
+                    world.index.write().unwrap().upsert(uri.clone(), &analysis);
+                }
+            }
+        }
+        "textDocument/didClose" => {
+            if let Ok(p) = serde_json::from_value::<DidCloseTextDocumentParams>(note.params) {
+                let uri = p.text_document.uri;
+                world.docs.close(&uri);
+                world.cache.invalidate(&uri);
+                world.dirty.remove(&uri);
+                publish_diagnostics(world, uri, Vec::new());
+            }
+        }
+        "workspace/didChangeWatchedFiles" => {
+            // 索引里已失效的文件就地重扫：先移除，再按需重建（低频事件，直接重建最省心）。
+            if let Some(root) = world.root.clone() {
+                log_message(&world.sender, lsp_types::MessageType::INFO, "文件变更：重建索引");
+                let (tx, _rx) = unbounded::<Event>();
+                let _ = tx;
+                rebuild_index(world, root);
+            }
+        }
+        "workspace/didChangeWatchedFiles_changed" => {}
+        "workspace/didChangeWorkspaceFolders" => {
+            if let Some(root) = world.root.clone() {
+                rebuild_index(world, root);
+            }
+        }
+        "workspace/didChangeConfiguration" => {
+            if let Ok(v) = serde_json::from_value::<serde_json::Value>(note.params) {
+                if let Some(ms) = v
+                    .pointer("/settings/emueraLsp/debounceMs")
+                    .and_then(|x| x.as_u64())
+                {
+                    world.debounce = Duration::from_millis(ms.clamp(10, 2000));
+                }
+            }
+        }
+        "$/cancelRequest" => {}
+        _ => {}
+    }
+}
+
+fn rebuild_index(world: &mut World, root: PathBuf) {
+    if world.index_inflight {
+        return;
+    }
+    world.index_inflight = true;
+    let host = world.host.clone();
+    let tx = world.event_tx.clone();
+    std::thread::Builder::new()
+        .name("reindex".into())
+        .spawn(move || {
+            let idx = SymbolIndex::build(&host, &root, &|_, _| {});
+            let _ = tx.send(Event::Index(Box::new(idx)));
+        })
+        .ok();
+}
+
+/// 把脏文档的诊断跑一遍（去抖到期时调用）。
+fn flush_diagnostics(world: &mut World) {
+    world.diag_due = None;
+    if world.dirty.is_empty() {
+        return;
+    }
+    let uris: Vec<Url> = world.dirty.drain().collect();
+    for uri in uris {
+        // 版本守卫：分析取的是「当前版本」，期间若又变，下一次 didChange 会再排一次。
+        let Some(doc) = world.docs.get(&uri).cloned() else { continue };
+        let analysis = {
+            let index = world.index.read().unwrap();
+            world.cache.get_or_analyze(&world.host, &index, &doc)
+        };
+        let diags = diagnostics_of(&doc, &analysis);
+        publish_diagnostics(world, uri, diags);
+    }
+}
+
+/// `FileAnalysis` → LSP 诊断（位置已在分析层换算成 UTF-16）。
+pub fn diagnostics_of(doc: &Document, analysis: &FileAnalysis) -> Vec<lsp_types::Diagnostic> {
+    let mut out = Vec::with_capacity(analysis.diags.len());
+    let line_count = doc.line_count();
+    for d in &analysis.diags {
+        if d.line >= line_count {
+            continue;
+        }
+        let line_text = doc.line(d.line).unwrap_or("");
+        let max_col = crate::text::utf16_len(line_text);
+        let col = d.col.min(max_col);
+        let end = d.end_col.min(max_col).max(col + 1).min(max_col.max(col + 1));
+        out.push(lsp_types::Diagnostic {
+            range: lsp_types::Range {
+                start: Position { line: d.line, character: col },
+                end: Position { line: d.line, character: end },
+            },
+            severity: Some(match d.severity {
+                crate::lang::lex::Sev::Error => lsp_types::DiagnosticSeverity::ERROR,
+                crate::lang::lex::Sev::Warning => lsp_types::DiagnosticSeverity::WARNING,
+                crate::lang::lex::Sev::Info => lsp_types::DiagnosticSeverity::INFORMATION,
+            }),
+            code: Some(lsp_types::NumberOrString::String(d.code.to_string())),
+            code_description: None,
+            source: Some(SERVER_NAME.to_string()),
+            message: d.message.clone(),
+            related_information: None,
+            tags: None,
+            data: None,
+        });
+    }
+    out
+}
+
+fn publish_diagnostics(world: &World, uri: Url, diagnostics: Vec<lsp_types::Diagnostic>) {
+    let params = PublishDiagnosticsParams { uri, diagnostics, version: None };
+    let note = Notification::new("textDocument/publishDiagnostics".into(), params);
+    let _ = world.sender.send(Message::Notification(note));
+}
+
+fn log_message(sender: &Sender<Message>, typ: lsp_types::MessageType, message: &str) {
+    let params = lsp_types::LogMessageParams { typ, message: message.to_string() };
+    let note = Notification::new("window/logMessage".into(), params);
+    let _ = sender.send(Message::Notification(note));
+}
+
+fn respond(world: &World, id: RequestId, value: serde_json::Value) {
+    let _ = world.sender.send(Message::Response(Response::new_ok(id, value)));
+}
+
+fn respond_err(world: &World, id: RequestId, code: i32, message: String) {
+    let _ = world.sender.send(Message::Response(Response::new_err(id, code, message)));
+}
+
+/// 未使用的占位：保留 `Path` 导入给未来 `file_operations` 用。
+fn _unused(_: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lsp_types::Url;
+
+    #[test]
+    fn diagnostics_clamp_to_line_width() {
+        let doc = Document::new(
+            Url::parse("file:///t.erb").unwrap(),
+            1,
+            "erb".into(),
+            "PRINT 1\n".to_string(),
+        );
+        let mut a = FileAnalysis::default();
+        a.diags.push(crate::lang::lex::Diagnostic {
+            line: 0,
+            col: 999,
+            end_col: 1000,
+            severity: crate::lang::lex::Sev::Error,
+            code: "erb-syntax",
+            message: "x".into(),
+        });
+        let out = diagnostics_of(&doc, &a);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].range.start.character, 7);
+    }
+}

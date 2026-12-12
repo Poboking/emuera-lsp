@@ -1,0 +1,263 @@
+//! 线协议集成测试 —— 起**真进程**，用 `Content-Length` 帧说话。
+//!
+//! 为什么不用进程内 handler 测试代替：上一版最严重的问题恰好不在纯函数里，而在
+//! 「协议层有没有真的把能力暴露出去、初始化能力表对不对、诊断有没有发出去」。这些只有走
+//! stdio 才能证明。这里的判定口径与真实编辑器一致：发帧 → 收帧 → 看 JSON。
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+struct Client {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: i64,
+}
+
+impl Client {
+    fn spawn() -> Self {
+        let exe = env!("CARGO_BIN_EXE_emuera-lsp");
+        let mut child = Command::new(exe)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("起服务进程");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+        Self { child, stdin, stdout, next_id: 1 }
+    }
+
+    fn send(&mut self, msg: Value) {
+        let body = serde_json::to_vec(&msg).expect("序列化");
+        write!(self.stdin, "Content-Length: {}\r\n\r\n", body.len()).expect("写头");
+        self.stdin.write_all(&body).expect("写体");
+        self.stdin.flush().expect("flush");
+    }
+
+    fn read_msg(&mut self) -> Value {
+        let mut len = 0usize;
+        loop {
+            let mut line = String::new();
+            let n = self.stdout.read_line(&mut line).expect("读头");
+            assert!(n > 0, "服务端提前关闭了 stdout");
+            let t = line.trim();
+            if t.is_empty() {
+                break;
+            }
+            if let Some(v) = t.strip_prefix("Content-Length:") {
+                len = v.trim().parse().expect("Content-Length");
+            }
+        }
+        let mut buf = vec![0u8; len];
+        self.stdout.read_exact(&mut buf).expect("读体");
+        serde_json::from_slice(&buf).expect("JSON")
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        self.wait_for(|m| m.get("id").map(|v| v.as_i64() == Some(id)).unwrap_or(false))
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        self.send(json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    }
+
+    fn wait_for(&mut self, pred: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < deadline, "等消息超时");
+            let m = self.read_msg();
+            if pred(&m) {
+                return m;
+            }
+        }
+    }
+
+    fn initialize(&mut self, root: Option<String>) -> Value {
+        let params = match root {
+            Some(r) => json!({
+                "processId": null,
+                "capabilities": {},
+                "rootUri": r,
+            }),
+            None => json!({"processId": null, "capabilities": {}}),
+        };
+        let resp = self.request("initialize", params);
+        self.notify("initialized", json!({}));
+        resp
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn temp_root(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("emuera-lsp-wire-{tag}-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn file_uri(dir: &std::path::Path, name: &str) -> String {
+    let p = dir.join(name);
+    let mut s = String::from("file:///");
+    s.push_str(&p.to_string_lossy().replace('\\', "/"));
+    s
+}
+
+#[test]
+fn initialize_advertises_full_capability_set() {
+    let mut c = Client::spawn();
+    let root = temp_root("caps");
+    let resp = c.initialize(Some(file_uri(&root, "x.ERB")));
+    let caps = &resp["result"]["capabilities"];
+    assert!(caps["completionProvider"].is_object(), "{caps}");
+    assert!(caps["hoverProvider"].is_boolean() || caps["hoverProvider"].is_object());
+    assert!(caps["definitionProvider"].is_boolean() || caps["definitionProvider"].is_object());
+    assert_eq!(caps["textDocumentSync"]["change"], 2, "必须是 INCREMENTAL(2)");
+    assert_eq!(caps["textDocumentSync"]["openClose"], true);
+    assert!(caps["semanticTokensProvider"].is_object());
+    assert!(caps["foldingRangeProvider"].is_boolean() || caps["foldingRangeProvider"].is_object());
+    assert!(caps["signatureHelpProvider"].is_object());
+    assert!(caps["renameProvider"].is_object() || caps["renameProvider"].is_boolean());
+    let legend = &caps["semanticTokensProvider"]["legend"]["tokenTypes"];
+    assert!(legend.as_array().map(|a| a.len()).unwrap_or(0) >= 10, "{legend}");
+
+    // 正常关停路径
+    let _ = c.request("shutdown", Value::Null);
+    c.notify("exit", Value::Null);
+}
+
+#[test]
+fn opens_corpus_shaped_file_without_diagnostics_and_completes() {
+    let mut c = Client::spawn();
+    let root = temp_root("open");
+    c.initialize(Some(file_uri(&root, "x.ERB")));
+
+    let uri = file_uri(&root, "test.ERB");
+    let text = "@M_TEST(ARG)\nCFLAG:0 = ARG\nLOCALS = \"x\"\nRESULT = ABS(-1)\nRETURN RESULT\n";
+    c.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "erb", "version": 1, "text": text}}),
+    );
+
+    // 合法代码：诊断必须是一条都没有（旧版在这里会报 4 条 `=` 误报）
+    let diag = c.wait_for(|m| {
+        m.get("method").and_then(|x| x.as_str()) == Some("textDocument/publishDiagnostics")
+    });
+    let list = diag["params"]["diagnostics"].as_array().cloned().unwrap_or_default();
+    assert!(list.is_empty(), "合法文件不该有诊断：{list:?}");
+
+    // 行首补全
+    let comp = c.request(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": uri}, "position": {"line": 4, "character": 0}}),
+    );
+    let items = comp["result"]["items"].as_array().or_else(|| comp["result"].as_array()).cloned().unwrap_or_default();
+    let labels: Vec<String> = items
+        .iter()
+        .filter_map(|i| i["label"].as_str().map(|s| s.to_string()))
+        .collect();
+    assert!(labels.iter().any(|l| l == "PRINT"), "行首应给指令：{labels:?}");
+}
+
+#[test]
+fn broken_line_publishes_diagnostic_with_source() {
+    let mut c = Client::spawn();
+    let root = temp_root("broken");
+    c.initialize(Some(file_uri(&root, "x.ERB")));
+    let uri = file_uri(&root, "broken.ERB");
+    // 未闭合的 `{` 连续块：逻辑行读取器必报结构性错误
+    let text = "{\nPRINT 1\n";
+    c.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "erb", "version": 1, "text": text}}),
+    );
+    let diag = c.wait_for(|m| {
+        m.get("method").and_then(|x| x.as_str()) == Some("textDocument/publishDiagnostics")
+    });
+    let list = diag["params"]["diagnostics"].as_array().cloned().unwrap_or_default();
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0]["source"], "emuera-lsp");
+    assert_eq!(list[0]["severity"], 1, "结构性错误应为 Error");
+}
+
+#[test]
+fn hover_and_semantic_tokens_answer_over_wire() {
+    let mut c = Client::spawn();
+    let root = temp_root("sem");
+    c.initialize(Some(file_uri(&root, "x.ERB")));
+    let uri = file_uri(&root, "sem.ERB");
+    let text = "@F(a)\nX = ABS(a)\nRETURN X\n";
+    c.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "erb", "version": 1, "text": text}}),
+    );
+    let _ = c.wait_for(|m| {
+        m.get("method").and_then(|x| x.as_str()) == Some("textDocument/publishDiagnostics")
+    });
+
+    let hover = c.request(
+        "textDocument/hover",
+        json!({"textDocument": {"uri": uri}, "position": {"line": 1, "character": 5}}),
+    );
+    let value = hover["result"]["contents"]["value"].as_str().unwrap_or("");
+    assert!(value.contains("内建函数"), "悬停应给出内建函数说明：{value}");
+
+    let tokens = c.request(
+        "textDocument/semanticTokens/full",
+        json!({"textDocument": {"uri": uri}}),
+    );
+    let data = tokens["result"]["data"].as_array().cloned().unwrap_or_default();
+    assert!(!data.is_empty(), "语义高亮应有 token");
+
+    let symbols = c.request(
+        "textDocument/documentSymbol",
+        json!({"textDocument": {"uri": uri}}),
+    );
+    let syms = symbols["result"].as_array().cloned().unwrap_or_default();
+    assert!(syms.iter().any(|s| s["name"] == "F"), "{syms:?}");
+}
+
+#[test]
+fn incremental_change_replaces_diagnostics() {
+    let mut c = Client::spawn();
+    let root = temp_root("inc");
+    c.initialize(Some(file_uri(&root, "x.ERB")));
+    let uri = file_uri(&root, "inc.ERB");
+    c.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "erb", "version": 1, "text": "{\nPRINT 1\n"}}),
+    );
+    let first = c.wait_for(|m| {
+        m.get("method").and_then(|x| x.as_str()) == Some("textDocument/publishDiagnostics")
+    });
+    assert_eq!(first["params"]["diagnostics"].as_array().map(|a| a.len()).unwrap_or(0), 1);
+
+    // 补上 `}`：诊断应清空
+    c.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": {"uri": uri, "version": 2},
+            "contentChanges": [{
+                "range": {"start": {"line": 1, "character": 7}, "end": {"line": 1, "character": 7}},
+                "text": "\n}"
+            }]
+        }),
+    );
+    let second = c.wait_for(|m| {
+        m.get("method").and_then(|x| x.as_str()) == Some("textDocument/publishDiagnostics")
+            && m["params"]["version"].is_null()
+    });
+    let list = second["params"]["diagnostics"].as_array().cloned().unwrap_or_default();
+    assert!(list.is_empty(), "闭合后应无诊断：{list:?}");
+}
