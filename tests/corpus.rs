@@ -99,6 +99,16 @@ fn project_keyword_index_matches_corpus_size() {
     let host = LangHost::with_project(&root);
     assert!(host.keywords.total() > 3000, "关键字表过小：{}", host.keywords.total());
     assert!(host.project.rename.len() > 1000);
+    // ERD 用户变量关键字表（`SEMEN_MATRIX@2.ERD` 这类）必须装上，否则 `MY_TABLE:关键字` 补不出。
+    assert!(host.keywords.erd_len() > 0, "语料里有 .erd，ERD 表不该为空");
+    let erd_var = host
+        .keywords
+        .erd_dims_iter()
+        .find(|((_, _), rows)| !rows.is_empty())
+        .map(|((name, _), _)| name.clone())
+        .expect("至少一张非空 ERD 表");
+    let entries = host.keywords.entries(&erd_var).expect("ERD 补全视图");
+    assert!(!entries.is_empty(), "ERD 表 {erd_var} 的补全视图为空");
 }
 
 /// 兜底：`collect_sources` 只认 `.erb/.erh`（大小写不敏感）。

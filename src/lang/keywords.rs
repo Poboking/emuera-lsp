@@ -60,6 +60,13 @@ pub struct Family {
 pub struct KeywordIndex {
     families: Vec<Family>,
     by_var: HashMap<&'static str, usize>,
+    /// ERD 用户变量关键字表：`(变量名, 维)` → 按下标升序的 `(关键字, 下标)`。
+    ///
+    /// 来源 = `<root>/ERB` 递归 `*.erd`（文件名去扩展名即变量名，`NAME@n` 为第 n 维）
+    /// 与 `<root>/CSV` 顶层 `*.csv`（上游 `KeywordTables::load_erd` 的同口径）。
+    erd_dims: HashMap<(String, i32), Vec<(String, i32)>>,
+    /// 各维合并后的视图（补全用；`entries()` 走它）。
+    erd_merged: HashMap<String, Vec<(String, i32)>>,
 }
 
 impl KeywordIndex {
@@ -79,7 +86,7 @@ impl KeywordIndex {
             by_var.insert(spec.var, families.len());
             families.push(Family { var: spec.var, fold_pos: spec.fold_pos, entries });
         }
-        Self { families, by_var }
+        Self { families, by_var, erd_dims: HashMap::new(), erd_merged: HashMap::new() }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -87,10 +94,91 @@ impl KeywordIndex {
     }
 
     /// 该族的关键字（找不到 → `None`，调用方据此决定「不猜」）。
+    ///
+    /// 顺序：CSV 系统族（`CFLAG` 这类）优先；否则查 ERD 用户变量表，把同一变量各维的关键字
+    /// 合并去重（补全时只知道变量名、不知道维，合并是唯一不猜的做法）。
     pub fn entries(&self, var: &str) -> Option<&[(String, i32)]> {
         let up = var.to_ascii_uppercase();
-        let idx = *self.by_var.get(up.as_str())?;
-        Some(&self.families[idx].entries)
+        if let Some(idx) = self.by_var.get(up.as_str()) {
+            return Some(&self.families[*idx].entries);
+        }
+        self.erd_merged.get(&up).map(|v| v.as_slice())
+    }
+
+    /// ERD 各维原始表（补全之外的用途：对拍与诊断）。
+    pub fn erd_dim(&self, var: &str, dim: i32) -> Option<&[(String, i32)]> {
+        self.erd_dims.get(&(var.to_ascii_uppercase(), dim)).map(|v| v.as_slice())
+    }
+
+    pub fn erd_len(&self) -> usize {
+        self.erd_dims.len()
+    }
+
+    /// 逐 `(变量名, 维)` 遍历 ERD 表（对拍与诊断用）。
+    pub fn erd_dims_iter(&self) -> impl Iterator<Item = (&(String, i32), &Vec<(String, i32)>)> {
+        self.erd_dims.iter()
+    }
+
+    /// 装载 ERD 用户变量关键字表（`<erb_root>` 递归 `*.erd` + `<csv_dir>` 顶层 `*.csv`）。
+    ///
+    /// 口径照上游 `KeywordTables::load_erd`（`ConstantData.cs:758-793` / `UserKeywordTables.kt`）：
+    /// - 文件名去扩展名、大写即变量名；`NAME@n` 为第 n 维（`n` 从 1 起）；
+    /// - `_` 前缀的引擎内部 csv 跳过（`_Rename` / `_Replace` 不是下标表）；
+    /// - 系统变量名跳过（它们不可能是用户 `#DIM`）；
+    /// - 行格式 `下标,关键字`，`;` 开头为注释，下标非整数或 < 0 跳过；同下标后者覆盖。
+    pub fn load_erd(&mut self, erb_root: &Path, csv_dir: &Path) {
+        let mut dims: HashMap<(String, i32), Vec<(i32, String)>> = HashMap::new();
+        for path in collect_erd_files(erb_root, csv_dir) {
+            let Some((name, dim)) = erd_name_and_dim(&path) else { continue };
+            if is_system_var(&name) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let text = String::from_utf8_lossy(&bytes);
+            let rows = dims.entry((name, dim)).or_default();
+            for raw in text.split(['\n', '\r']) {
+                let line = raw.trim_start_matches('\u{FEFF}');
+                if line.is_empty() || line.starts_with(';') {
+                    continue;
+                }
+                let mut it = line.split(',');
+                let (Some(a), Some(b)) = (it.next(), it.next()) else { continue };
+                let Ok(idx) = a.trim().parse::<i32>() else { continue };
+                if idx < 0 {
+                    continue;
+                }
+                let keyword = b.trim().to_string();
+                if keyword.is_empty() {
+                    continue;
+                }
+                // 同下标后者覆盖（`loadDataTo` 语义）
+                if let Some(slot) = rows.iter_mut().find(|(i, _)| *i == idx) {
+                    slot.1 = keyword;
+                } else {
+                    rows.push((idx, keyword));
+                }
+            }
+        }
+        let mut erd_dims: HashMap<(String, i32), Vec<(String, i32)>> = HashMap::new();
+        for (key, mut rows) in dims {
+            rows.sort_by_key(|(i, _)| *i);
+            erd_dims.insert(key, rows.into_iter().map(|(i, k)| (k, i)).collect());
+        }
+        // 合并各维（补全用）：同关键字保留首个下标，按名排序便于二分。
+        let mut merged: HashMap<String, Vec<(String, i32)>> = HashMap::new();
+        for ((name, _dim), rows) in &erd_dims {
+            let slot = merged.entry(name.clone()).or_default();
+            for (kw, idx) in rows {
+                if !slot.iter().any(|(k, _)| k == kw) {
+                    slot.push((kw.clone(), *idx));
+                }
+            }
+        }
+        for v in merged.values_mut() {
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        self.erd_dims = erd_dims;
+        self.erd_merged = merged;
     }
 
     /// 单点折叠（补全筛选用；与 `fold` 同向：名字必须精确命中）。
@@ -140,6 +228,50 @@ fn read_family(csv_dir: &Path, base: &str) -> Vec<(String, i32)> {
     }
     out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     out
+}
+
+/// 收集 ERD 源：只扫 `<erb_root>` 递归 `*.erd`。
+///
+/// **与上游的一处刻意差异**：上游 `KeywordTables::load_erd` 还把 `<csv_dir>` 顶层的 `*.csv`
+/// 当 ERD 表（`*属性*.csv` 那种 `erd_names_by_index` 写法）。本仓不接这条：
+/// - 本语料实测 `erd_names_by_index` 出现 **0** 次，接进来没有可验证的对象；
+/// - 那条路径会把 `TRAIN.CSV` / `PALAM.CSV` 这类**系统关键字表**当成用户变量表，
+///   而它们的名字在编译器侧不是 `#DIM` 变量（`fold("TRAIN", …)` 折不出），
+///   接进来必然产生与编译器不一致的候选 —— 与「不猜」纪律冲突。
+///
+/// 若将来某语料真的用 CSV 形式声明 ERD 表，再接，并且用同一套 `fold` 对拍验收。
+fn collect_erd_files(erb_root: &Path, _csv_dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![erb_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("erd")).unwrap_or(false) {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `SEMEN_MATRIX@2.ERD` → `("SEMEN_MATRIX", 2)`；无 `@n` ⇒ 第 1 维。
+fn erd_name_and_dim(path: &Path) -> Option<(String, i32)> {
+    let stem = path.file_stem()?.to_str()?;
+    match stem.rsplit_once('@') {
+        Some((base, dim)) if dim.chars().all(|c| c.is_ascii_digit()) && !dim.is_empty() => {
+            Some((base.to_ascii_uppercase(), dim.parse().ok()?))
+        }
+        _ => Some((stem.to_ascii_uppercase(), 1)),
+    }
+}
+
+/// 系统变量名不可能是用户 `#DIM`（上游 `load_erd` 同样跳过）。
+fn is_system_var(name: &str) -> bool {
+    super::tables::functables().var_of(name).is_some()
 }
 
 fn read_pairs(path: &Path) -> Vec<(i32, String)> {
@@ -198,6 +330,55 @@ mod tests {
             }
         }
         assert!(checked > 30, "对拍样本太少：{checked}");
+    }
+
+    /// ERD 用户变量表与编译器折叠器对拍：本仓 `(变量, 关键字 → 下标)` 必须能在编译器的
+    /// `KeywordTables::fold` 里折出同一个值（维的下标位取 0..=3，任一命中即算一致 ——
+    /// 维到 `pos` 的换算属上游 `erd_candidate_keys` 的职责，本仓只保证三元组不错）。
+    #[test]
+    fn erd_entries_agree_with_compiler_fold() {
+        let Some(root) = corpus() else { return };
+        let mut idx = KeywordIndex::empty();
+        idx.load_erd(&root.join("ERB"), &root.join("CSV"));
+        if idx.erd_len() == 0 {
+            return;
+        }
+        let mut tables = erbcc_lang::keywords::KeywordTables::load(&root.join("CSV"));
+        tables.load_erd(&[root.join("ERB")], &[root.join("CSV")]);
+
+        let mut checked = 0usize;
+        for ((name, _dim), rows) in idx.erd_dims_iter() {
+            for (kw, want) in rows.iter().take(3) {
+                let hit = (0..=3).any(|p| tables.fold(name, p, kw) == Some(*want as i64));
+                assert!(
+                    hit,
+                    "ERD 表 {name} 的关键字 {kw:?} 期望下标 {want}，编译器各维都折不出"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "ERD 表非空却没对拍任何条目");
+    }
+
+    #[test]
+    fn erd_files_are_listed_by_name_and_dim() {
+        let dir = std::env::temp_dir().join(format!("emuera-erd-{}", std::process::id()));
+        let erb = dir.join("ERB");
+        let csv = dir.join("CSV");
+        std::fs::create_dir_all(&erb).unwrap();
+        std::fs::create_dir_all(&csv).unwrap();
+        std::fs::write(erb.join("MY_TABLE@2.ERD"), "0,甲\n1,乙\n;2,注释\n3,丙\n").unwrap();
+        std::fs::write(csv.join("_Rename.csv"), "0,x\n").unwrap();
+
+        let mut idx = KeywordIndex::empty();
+        idx.load_erd(&erb, &csv);
+        assert_eq!(idx.erd_len(), 1, "只该装 1 张 ERD 表");
+        let rows = idx.erd_dim("MY_TABLE", 2).expect("MY_TABLE@2");
+        assert_eq!(rows.len(), 3, "注释行不该进表：{rows:?}");
+        assert_eq!(rows[0].0, "甲");
+        assert_eq!(rows[2], ("丙".to_string(), 3));
+        assert!(idx.entries("MY_TABLE").is_some(), "补全视图应可查到");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

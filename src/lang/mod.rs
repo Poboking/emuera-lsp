@@ -41,7 +41,10 @@ impl LangHost {
     /// 以游戏根装载项目上下文。
     pub fn with_project(root: &std::path::Path) -> Self {
         let project = ProjectConfig::load(root);
-        let keywords = keywords::KeywordIndex::load(&root.join("CSV"));
+        let mut keywords = keywords::KeywordIndex::load(&root.join("CSV"));
+        // ERD 用户变量关键字表（`#DIM` 数组的 `NAME@dim` 名表）：语料里确有 `.erd`，
+        // 不装的话 `MY_TABLE:甲` 这类下标在补全里永远给不出来。
+        keywords.load_erd(&root.join("ERB"), &root.join("CSV"));
         Self { project, keywords }
     }
 
