@@ -31,6 +31,19 @@ pub fn hover(ctx: &Ctx, pos: Position) -> Option<Hover> {
         ));
     }
 
+    // 1b) 项目级 `#DIM`（文件级声明 = 全局变量）
+    if let Some((uri, d)) = ctx.index.globals(&up).first() {
+        return Some(hover_md(
+            format!(
+                "**全局变量** `{}`\n\n`#DIM` 声明于 `{}:{}`",
+                d.name,
+                uri.path().rsplit('/').next().unwrap_or_default(),
+                d.decl_line + 1
+            ),
+            range,
+        ));
+    }
+
     // 2) 变量族关键字（`CFLAG:` 后面那个词）
     if let Some(family) = family_before(line, span.0) {
         if let Some(entries) = ctx.host.keywords.entries(&family) {

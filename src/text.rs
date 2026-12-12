@@ -138,7 +138,7 @@ fn prev_char_start(line: &str, at: usize) -> Option<usize> {
 }
 
 fn is_word_char(c: char) -> bool {
-    !erbcc_rs::lexer::is_identifier_terminator(c)
+    !erbcc_lang::lexer::is_identifier_terminator(c)
 }
 
 /// 光标处标识符词的字节区间 `(start, end)`。

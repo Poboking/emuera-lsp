@@ -1,0 +1,12 @@
+id = "emuera-erb"
+name = "Emuera ERB"
+version = "0.1.0"
+schema_version = 1
+authors = ["Poboking"]
+description = "Emuera ERB support: diagnostics, completion, navigation and semantic highlighting via emuera-lsp."
+repository = "https://github.com/Poboking/emuera-lsp"
+
+# 语法高亮走两条路：
+# 1. 本扩展**不**声明 tree-sitter grammar —— 用一个凑合的 grammar 反而会压过 LSP 的语义高亮；
+# 2. 由 `emuera-lsp` 提供 `textDocument/semanticTokens`（指令/内建函数/变量族/CSV 关键字/
+#    局部与全局变量/宏/字符串/数字/注释共 12 类），Zed 支持时直接吃这一份。

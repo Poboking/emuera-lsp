@@ -24,7 +24,7 @@ fn scan_function_names(files: &[PathBuf]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for p in files {
         let Ok(bytes) = std::fs::read(p) else { continue };
-        let text = erbcc_rs::logical::decode_bytes(&bytes);
+        let text = erbcc_lang::logical::decode_bytes(&bytes);
         for line in text.lines() {
             let t = line.trim_start();
             if let Some(rest) = t.strip_prefix("#FUNCTION") {
@@ -59,7 +59,7 @@ fn corpus_sample_has_zero_diagnostics() {
     let picks = sample(&files, 300);
     for p in &picks {
         let bytes = std::fs::read(p).expect("读语料文件");
-        let text = erbcc_rs::logical::decode_bytes(&bytes);
+        let text = erbcc_lang::logical::decode_bytes(&bytes);
         let a = analyze(&host, &methods, &p.to_string_lossy(), &text);
         if !a.diags.is_empty() {
             let first = &a.diags[0];

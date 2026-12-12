@@ -2,16 +2,16 @@
 //!
 //! 三件东西决定源码怎么被理解，全部从项目根读、全部转手 `erbcc-rs`：
 //! - `emuera.config` 的两条词法开关（全角空格算不算空白、FORM 里三连记号是否保持字面）
-//!   → `erbcc_rs::config::SystemLexerFlags`
+//!   → `erbcc_lang::config::SystemLexerFlags`
 //! - `ERB/**/*.erh` 的 `#DEFINE` 宏表（`[IF 宏]` 与 `%宏%` 展开都要它）
-//!   → `erbcc_rs::config::attach_erh_macros`
+//!   → `erbcc_lang::config::attach_erh_macros`
 //! - `CSV/_Rename.csv` 的 `[[原名]]` 改名表（语料 17,600 处 `[[`，不装载就满屏假词法错误）
-//!   → `erbcc_rs::scan::rename_dict`
+//!   → `erbcc_lang::scan::rename_dict`
 
 use std::path::{Path, PathBuf};
 
-use erbcc_rs::config::{attach_erh_macros, SystemLexerFlags};
-use erbcc_rs::lexer::LexerConfig;
+use erbcc_lang::config::{attach_erh_macros, SystemLexerFlags};
+use erbcc_lang::lexer::LexerConfig;
 
 /// 项目根探测结果。
 #[derive(Clone, Debug, Default)]
@@ -23,6 +23,11 @@ pub struct ProjectConfig {
     pub macros: Vec<String>,
     /// 改名表：`(键, 值)`，已按键长降序 —— 与 erbcc 读行层同序。
     pub rename: Vec<(String, String)>,
+    /// 改名表的按名查表形式（键 = `[[…]]` 里的名字，值 = 替换值）。
+    ///
+    /// 读行层替换按「名字查表」比「逐键全量替换」快一个量级（键数 2,056，逐行替换是
+    /// O(行长 × 键数)），且语义等价：键恒为 `[[名字]]` 全串。
+    pub rename_map: rustc_hash::FxHashMap<String, String>,
     /// 一行可读的装载结论（日志、`window/logMessage` 用）。
     pub note: String,
 }
@@ -35,6 +40,7 @@ impl ProjectConfig {
             lexer: LexerConfig::default(),
             macros: Vec::new(),
             rename: Vec::new(),
+            rename_map: Default::default(),
             note: "无项目上下文（未找到 ERB/ 或 CSV/）".to_string(),
         }
     }
@@ -55,7 +61,7 @@ impl ProjectConfig {
         let csv = root.join("CSV");
         let rename_csv = csv.join("_Rename.csv");
         let mut rename = if rename_csv.is_file() {
-            erbcc_rs::scan::rename_dict(&rename_csv.to_string_lossy()).unwrap_or_default()
+            erbcc_lang::scan::rename_dict(&rename_csv.to_string_lossy()).unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -78,7 +84,12 @@ impl ProjectConfig {
             note.push_str(&format!(" · config 告警 {} 条", flag_warnings.len()));
         }
 
-        Self { root: Some(root.to_path_buf()), lexer, macros, rename, note }
+        let rename_map: rustc_hash::FxHashMap<String, String> = rename
+            .iter()
+            .map(|(k, v)| (k.trim_start_matches("[[").trim_end_matches("]]").to_string(), v.clone()))
+            .collect();
+
+        Self { root: Some(root.to_path_buf()), lexer, macros, rename, rename_map, note }
     }
 
     /// 从任意路径向上找游戏根：含 `ERB` 或 `CSV` 子目录、或含 `emuera.config` 的那一层。

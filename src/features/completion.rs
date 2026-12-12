@@ -180,6 +180,8 @@ fn collect(ctx: &Ctx, pos: Position) -> Vec<CompletionItem> {
         }
         let r = next_rank(&mut rank);
         push_local_vars(ctx, &mut out, &matches, &r);
+        let r = next_rank(&mut rank);
+        push_global_vars(ctx, &mut out, &matches, &r);
         // 行首也允许 `#` 开头的声明行
         if prefix.is_empty() {
             for (d, doc) in SHARP_DIRECTIVES {
@@ -192,6 +194,8 @@ fn collect(ctx: &Ctx, pos: Position) -> Vec<CompletionItem> {
     // 4) 表达式位
     let r = next_rank(&mut rank);
     push_local_vars(ctx, &mut out, &matches, &r);
+    let r = next_rank(&mut rank);
+    push_global_vars(ctx, &mut out, &matches, &r);
     let r = next_rank(&mut rank);
     push_user_functions(ctx, &mut out, &matches, &r);
     let r = next_rank(&mut rank);
@@ -224,6 +228,22 @@ fn collect(ctx: &Ctx, pos: Position) -> Vec<CompletionItem> {
 /// `prefix` 之前的字节位置（用于判断语境）。
 fn prefix_start_offset(line: &str, cursor: usize, prefix: &str) -> usize {
     cursor.saturating_sub(prefix.len()).min(line.len())
+}
+
+/// 项目级 `#DIM`（文件级声明 = 全局变量）：跨文件可见，是 ERB 里最容易记错名字的一类。
+fn push_global_vars(ctx: &Ctx, out: &mut Vec<CompletionItem>, matches: &impl Fn(&str) -> bool, rank: &str) {
+    for name in ctx.index.global_names() {
+        if !matches(name) {
+            continue;
+        }
+        let detail = ctx
+            .index
+            .globals(&name.to_ascii_uppercase())
+            .first()
+            .map(|(u, d)| format!("全局变量 · #DIM 于 {}:{}", short_path(u), d.decl_line + 1))
+            .unwrap_or_else(|| "全局变量".to_string());
+        out.push(item(name, CompletionItemKind::VARIABLE, detail, rank, None));
+    }
 }
 
 fn push_local_vars(ctx: &Ctx, out: &mut Vec<CompletionItem>, matches: &impl Fn(&str) -> bool, rank: &str) {
@@ -370,7 +390,7 @@ pub fn signature_help(ctx: &Ctx, pos: Position) -> Option<SignatureHelp> {
         let start = trimmed
             .char_indices()
             .rev()
-            .take_while(|(_, c)| !erbcc_rs::lexer::is_identifier_terminator(*c))
+            .take_while(|(_, c)| !erbcc_lang::lexer::is_identifier_terminator(*c))
             .last()
             .map(|(i, _)| i)
             .unwrap_or(trimmed.len());

@@ -1,0 +1,16 @@
+[package]
+name = "emuera-erb"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Zed 扩展是 wasm cdylib，依赖 `zed_extension_api`（由 Zed 侧提供 ABI）。
+# 它不是本仓 workspace 的成员（下面这个空 `[workspace]` 就是声明），
+# 因此 `cargo build` 不会去编它，`cargo test` 也不受影响。
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zed_extension_api = "0.2"

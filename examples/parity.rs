@@ -10,9 +10,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use erbcc_rs::lexer::{flag, CharStream, ErbLexer, LexEnd};
-use erbcc_rs::logical::{split_lines, LogicalLineReader};
-use erbcc_rs::stmt::{FunctionTables, StmtParser};
+use erbcc_lang::lexer::{flag, CharStream, ErbLexer, LexEnd};
+use erbcc_lang::logical::{split_lines, LogicalLineReader};
+use erbcc_lang::stmt::{FunctionTables, StmtParser};
 
 fn tables() -> FunctionTables {
     FunctionTables::from_tsv(include_str!(
@@ -58,13 +58,13 @@ fn main() {
     let limit: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(400);
 
     let tables = tables();
-    let (sys_flags, _warnings) = erbcc_rs::config::SystemLexerFlags::from_game_root(&game_root);
-    let mut cfg = erbcc_rs::lexer::LexerConfig::from_system(sys_flags);
-    let erh = erbcc_rs::config::attach_erh_macros(&mut cfg, &game_root.join("ERB")).expect("ERH 宏表");
+    let (sys_flags, _warnings) = erbcc_lang::config::SystemLexerFlags::from_game_root(&game_root);
+    let mut cfg = erbcc_lang::lexer::LexerConfig::from_system(sys_flags);
+    let erh = erbcc_lang::config::attach_erh_macros(&mut cfg, &game_root.join("ERB")).expect("ERH 宏表");
     // `[IF 宏]` 的可用宏名 = ERH `#DEFINE` 表（装载期已归一）。
     let macros: Vec<String> = cfg.macros.keys().cloned().collect();
     let _ = erh.abort_note();
-    let rename = erbcc_rs::scan::rename_dict(&game_root.join("CSV").join("_Rename.csv").to_string_lossy())
+    let rename = erbcc_lang::scan::rename_dict(&game_root.join("CSV").join("_Rename.csv").to_string_lossy())
         .unwrap_or_default();
     let mut rename = rename;
     rename.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
@@ -89,7 +89,7 @@ fn main() {
     let mut user_methods: BTreeSet<String> = BTreeSet::new();
     for p in &files {
         let Ok(bytes) = std::fs::read(p) else { continue };
-        let text = erbcc_rs::logical::decode_bytes(&bytes);
+        let text = erbcc_lang::logical::decode_bytes(&bytes);
         for line in text.lines() {
             let t = line.trim_start();
             if let Some(rest) = t.strip_prefix("#FUNCTION") {
@@ -115,7 +115,7 @@ fn main() {
 
     for p in &sample {
         let Ok(bytes) = std::fs::read(p) else { continue };
-        let text = erbcc_rs::logical::decode_bytes(&bytes);
+        let text = erbcc_lang::logical::decode_bytes(&bytes);
 
         let t0 = Instant::now();
         let mut old = 0usize;

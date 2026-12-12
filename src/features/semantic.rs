@@ -119,9 +119,9 @@ fn classify(
     first: &Option<crate::lang::lex::Tok>,
     is_sharp: bool,
     declared: &rustc_hash::FxHashSet<String>,
-    builtin: &'static erbcc_rs::tables::BuiltinTable,
-    opcodes: &'static erbcc_rs::tables::OpcodeTable,
-    functables: &'static erbcc_rs::stmt::FunctionTables,
+    builtin: &'static erbcc_lang::tables::BuiltinTable,
+    opcodes: &'static erbcc_lang::tables::OpcodeTable,
+    functables: &'static erbcc_lang::stmt::FunctionTables,
     prev_tok: &mut Option<String>,
 ) -> (u32, u32) {
     let t = &toks[i];
@@ -159,9 +159,9 @@ fn classify_ident(
     i: usize,
     first: &Option<crate::lang::lex::Tok>,
     declared: &rustc_hash::FxHashSet<String>,
-    builtin: &'static erbcc_rs::tables::BuiltinTable,
-    opcodes: &'static erbcc_rs::tables::OpcodeTable,
-    functables: &'static erbcc_rs::stmt::FunctionTables,
+    builtin: &'static erbcc_lang::tables::BuiltinTable,
+    opcodes: &'static erbcc_lang::tables::OpcodeTable,
+    functables: &'static erbcc_lang::stmt::FunctionTables,
     prev: Option<String>,
 ) -> (u32, u32) {
     let t = &toks[i];
@@ -216,6 +216,10 @@ fn classify_ident(
             && matches!(d.kind, crate::lang::lex::DefKind::Function | crate::lang::lex::DefKind::FunctionProto)
     }) {
         return (T_FUNCTION, 0);
+    }
+    // 全局变量（文件级 `#DIM`）先于「已知函数名」判定，否则会被当成函数着色。
+    if !ctx.index.globals(&up).is_empty() {
+        return (T_VARIABLE, M_GLOBAL);
     }
     if ctx.index.known_name(&up) {
         return (T_FUNCTION, M_GLOBAL);

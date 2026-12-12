@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use erbcc_rs::logical::{split_lines, LogicalLineReader};
+use erbcc_lang::logical::{split_lines, LogicalLineReader};
 use emuera_lsp::lang::lex::tokenize;
 use emuera_lsp::lang::LangHost;
 
@@ -17,7 +17,7 @@ fn main() {
     );
     let host = LangHost::with_project(&root);
     let bytes = std::fs::read(&file).expect("读文件");
-    let text = erbcc_rs::logical::decode_bytes(&bytes);
+    let text = erbcc_lang::logical::decode_bytes(&bytes);
     println!("文件 {} · {} 行 · {} KB", file.display(), text.lines().count(), bytes.len() / 1024);
 
     let phys = split_lines(&text);

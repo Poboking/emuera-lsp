@@ -46,7 +46,7 @@ fn main() {
         .iter()
         .filter_map(|p| std::fs::read(p).ok())
         .flat_map(|b| {
-            let t = erbcc_rs::logical::decode_bytes(&b);
+            let t = erbcc_lang::logical::decode_bytes(&b);
             t.lines()
                 .filter_map(|l| {
                     let t = l.trim_start();
@@ -68,7 +68,7 @@ fn main() {
     let mut worst: (u128, String, usize) = (0, String::new(), 0);
     for p in &picks {
         let Ok(bytes) = std::fs::read(p) else { continue };
-        let text = erbcc_rs::logical::decode_bytes(&bytes);
+        let text = erbcc_lang::logical::decode_bytes(&bytes);
         let lines = text.lines().count();
         let t = Instant::now();
         let _ = analyze(&host, &methods, &p.to_string_lossy(), &text);
@@ -94,7 +94,7 @@ fn main() {
     // 2) 语义高亮（最慢文件整篇编码）
     let worst_path = PathBuf::from(&worst.1);
     if let Ok(bytes) = std::fs::read(&worst_path) {
-        let text = erbcc_rs::logical::decode_bytes(&bytes);
+        let text = erbcc_lang::logical::decode_bytes(&bytes);
         let doc = Document::new(
             Url::from_file_path(&worst_path).unwrap_or_else(|_| Url::parse("file:///w.erb").unwrap()),
             1,

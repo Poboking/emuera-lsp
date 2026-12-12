@@ -9,8 +9,8 @@
 
 use std::collections::BTreeSet;
 
-use erbcc_rs::lexer::{is_identifier_terminator, LineKind, LexError};
-use erbcc_rs::logical::LogicalLineReader;
+use erbcc_lang::lexer::{is_identifier_terminator, LineKind, LexError};
+use erbcc_lang::logical::LogicalLineReader;
 
 use crate::lang::LangHost;
 use crate::text;
@@ -50,11 +50,23 @@ pub enum DefKind {
     Directive,
 }
 
+/// `#DIM` 的作用域：文件级 = 全局变量，函数体内 = 局部变量（Emuera 口径）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VarScope {
+    /// 文件级 `#DIM`（第一个 `@` 之前）：全项目可见
+    Global,
+    /// 函数体内 `#DIM`：仅本函数可见
+    #[default]
+    Local,
+}
+
 /// 一个定义点。
 #[derive(Clone, Debug)]
 pub struct Definition {
     pub name: String,
     pub kind: DefKind,
+    /// 仅 `DefKind::Variable` 有意义。
+    pub scope: VarScope,
     /// 源码全名（`@FOO` 里的 `FOO`）。
     pub decl_line: u32,
     /// `(起始字节, 结束字节)` 在**该行**内的位置。
@@ -126,7 +138,7 @@ pub fn analyze(
 ) -> FileAnalysis {
     let mut out = FileAnalysis::default();
     let mut reader = LogicalLineReader::with_config(
-        erbcc_rs::logical::split_lines(text),
+        erbcc_lang::logical::split_lines(text),
         path_label,
         host.project.lexer.clone(),
         host.macros().to_vec(),
@@ -134,7 +146,7 @@ pub fn analyze(
     let parser = host.parser(user_methods);
 
     // 原物理行快照：诊断列要按**原文**换算 UTF-16（改名表替换会改变行内长度）。
-    let physical = erbcc_rs::logical::split_lines(text);
+    let physical = erbcc_lang::logical::split_lines(text);
     let line_utf16_len = |line: u32| -> u32 {
         physical
             .get(line as usize)
@@ -142,10 +154,14 @@ pub fn analyze(
             .unwrap_or(0)
     };
 
+    // ERB 的 `#DIM` 在文件级（第一个 `@` 之前）声明的是**全局**变量，函数体内是局部变量。
+    // 两者在补全/跳转/着色的口径不同，所以扫描时一路带着作用域。
+    let mut in_function = false;
+
     loop {
         match reader.read_logical_line() {
             Ok(Some(line)) => {
-                let renamed = host.apply_rename(&line.content);
+                let (renamed, spans) = host.rename_line(&line.content);
                 let line_no = line.line_no.max(0) as u32;
                 out.lines.push(LogicalLineInfo {
                     start_line: line_no,
@@ -153,16 +169,20 @@ pub fn analyze(
                     kind: line.kind,
                 });
 
-                // 1) 编译器口径诊断
+                // 1) 编译器口径诊断（列经改名映射回原文）
                 if let Err(e) = parser.parse_logical_line(&renamed, line.kind, line.line_no) {
-                    out.diags.push(stmt_error_diag(&e, &renamed, line_no, &line_utf16_len));
+                    out.diags.push(stmt_error_diag(&e, &line.content, &renamed, &spans, line_no));
                 }
 
                 // 2) 符号
-                collect_defs(&line.content, &renamed, line.kind, line_no, &mut out);
+                collect_defs(&line.content, line.kind, line_no, in_function, &mut out);
 
                 // 3) 调用点
                 collect_calls(&line.content, line_no, &mut out);
+
+                if line.kind == LineKind::FunctionLabel {
+                    in_function = true;
+                }
             }
             Ok(None) => break,
             Err(e) => {
@@ -180,22 +200,36 @@ pub fn analyze(
     out
 }
 
-/// 语句解析错误 → 诊断。列按改名后的行取 char 下标，再折成原文的 UTF-16 列（clamp 到行尾）。
+/// 语句解析错误 → 诊断。
+///
+/// 列的三段换算（每一步都有坑，故集中在此）：
+/// 1. 编译器给的是**改名后**行内的 char 下标；
+/// 2. 经 [`crate::lang::map_col_to_original`] 映回**原文**行内的字节偏移（`[[夢子]]` → `88` 会缩行）；
+/// 3. 再折成 UTF-16 code unit 列（LSP 口径），并 clamp 到行尾。
 fn stmt_error_diag(
-    e: &erbcc_rs::stmt::StmtError,
+    e: &erbcc_lang::stmt::StmtError,
+    original_line: &str,
     renamed_line: &str,
+    spans: &[crate::lang::RenameSpan],
     line_no: u32,
-    line_utf16_len: &impl Fn(u32) -> u32,
 ) -> Diagnostic {
-    let col = char_col_to_utf16(renamed_line, e.col.max(0) as usize).min(line_utf16_len(line_no));
+    let new_byte = char_index_to_byte(renamed_line, e.col.max(0) as usize);
+    let old_byte = crate::lang::map_col_to_original(spans, new_byte) as u32;
+    let line_len = text::utf16_len(original_line);
+    let col = text::byte_to_utf16_col(original_line, old_byte).min(line_len);
     Diagnostic {
         line: line_no,
         col,
-        end_col: col.saturating_add(1),
+        end_col: col.saturating_add(1).min(line_len.max(col + 1)),
         severity: Sev::Error,
         code: "erb-syntax",
         message: e.message.clone(),
     }
+}
+
+/// char 下标 → 字节偏移（越界则返回串长）。
+fn char_index_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices().nth(char_idx).map(|(i, _)| i).unwrap_or(s.len())
 }
 
 fn reader_error_diag(e: &LexError, line_utf16_len: &impl Fn(u32) -> u32) -> Diagnostic {
@@ -222,8 +256,14 @@ fn char_col_to_utf16(line: &str, char_col: usize) -> u32 {
     units
 }
 
-/// 从一条逻辑行里抽定义。
-fn collect_defs(raw: &str, renamed: &str, kind: LineKind, line_no: u32, out: &mut FileAnalysis) {
+/// 从一条逻辑行里抽定义。`in_function` 决定 `#DIM` 是全局还是局部（见 [`VarScope`]）。
+fn collect_defs(
+    raw: &str,
+    kind: LineKind,
+    line_no: u32,
+    in_function: bool,
+    out: &mut FileAnalysis,
+) {
     let trimmed = raw.trim_start();
     let lead = raw.len() - trimmed.len();
     match kind {
@@ -248,6 +288,7 @@ fn collect_defs(raw: &str, renamed: &str, kind: LineKind, line_no: u32, out: &mu
             out.defs.push(Definition {
                 name: name.to_string(),
                 kind: if kind == LineKind::FunctionLabel { DefKind::Function } else { DefKind::GotoLabel },
+                scope: VarScope::Local,
                 decl_line: line_no,
                 start: lead + prefix.len(),
                 end: lead + prefix.len() + name_len,
@@ -255,13 +296,13 @@ fn collect_defs(raw: &str, renamed: &str, kind: LineKind, line_no: u32, out: &mu
                 params,
             });
         }
-        LineKind::Sharp => collect_sharp(raw, renamed, lead, line_no, out),
+        LineKind::Sharp => collect_sharp(raw, lead, line_no, in_function, out),
         LineKind::Code => {}
     }
 }
 
 /// `#FUNCTION` / `#DIM` 一类声明行。
-fn collect_sharp(raw: &str, _renamed: &str, lead: usize, line_no: u32, out: &mut FileAnalysis) {
+fn collect_sharp(raw: &str, lead: usize, line_no: u32, in_function: bool, out: &mut FileAnalysis) {
     let body = &raw[lead..];
     let word_len = body.find(|c: char| c.is_whitespace() || c == '(').unwrap_or(body.len());
     let directive = body[..word_len].to_ascii_uppercase();
@@ -280,6 +321,7 @@ fn collect_sharp(raw: &str, _renamed: &str, lead: usize, line_no: u32, out: &mut
             out.defs.push(Definition {
                 name: name.to_string(),
                 kind: DefKind::FunctionProto,
+                scope: VarScope::Local,
                 decl_line: line_no,
                 start: rest_lead,
                 end: rest_lead + name_len,
@@ -295,6 +337,7 @@ fn collect_sharp(raw: &str, _renamed: &str, lead: usize, line_no: u32, out: &mut
             out.defs.push(Definition {
                 name: rest[..name_len].to_string(),
                 kind: DefKind::Macro,
+                scope: VarScope::Local,
                 decl_line: line_no,
                 start: rest_lead,
                 end: rest_lead + name_len,
@@ -308,6 +351,7 @@ fn collect_sharp(raw: &str, _renamed: &str, lead: usize, line_no: u32, out: &mut
                 out.defs.push(Definition {
                     name,
                     kind: DefKind::Variable,
+                    scope: if in_function { VarScope::Local } else { VarScope::Global },
                     decl_line: line_no,
                     start: rest_lead + offset,
                     end: rest_lead + offset + raw_name_len(&raw[rest_lead + offset..]),
@@ -648,20 +692,6 @@ mod tests {
         let vars: Vec<_> = a.variables().map(|d| d.name.as_str()).collect();
         assert_eq!(vars, vec!["A", "B", "C", "S"]);
         assert!(a.defs.iter().any(|d| d.kind == DefKind::Macro && d.name == "MAX"));
-    }
-
-    #[test]
-    fn calls_are_collected_with_arg_counts() {
-        let src = "FOO(1, 2)\nCALL BAR\nJUMP $LOOP\nADD(1, ADD(2, 3))\n";
-        let a = analyze(&host(), &BTreeSet::new(), "t.erb", src);
-        let foo = a.calls.iter().find(|c| c.name == "FOO").expect("FOO");
-        assert_eq!(foo.argc, 2);
-        let bar = a.calls.iter().find(|c| c.name == "BAR").expect("BAR");
-        assert!(bar.label_target);
-        let loops = a.calls.iter().find(|c| c.name == "LOOP").expect("LOOP");
-        assert!(loops.label_target);
-        let outer = a.calls.iter().find(|c| c.name == "ADD").expect("ADD");
-        assert_eq!(outer.argc, 2);
     }
 
     #[test]

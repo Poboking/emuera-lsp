@@ -51,6 +51,16 @@ pub fn definition(ctx: &Ctx, pos: Position) -> Option<GotoDefinitionResponse> {
         }));
     }
 
+    // 2b) 项目级 `#DIM`（全局变量）
+    if let Some((uri, d)) = ctx.index.globals(&up).first() {
+        if let Some(target) = target_range_for(ctx, uri, d.decl_line, d.start, d.end) {
+            return Some(GotoDefinitionResponse::Scalar(Location {
+                uri: uri.clone(),
+                range: target,
+            }));
+        }
+    }
+
     // 3) 全局函数：项目索引（可能多处定义 —— 全给，客户端自己排）
     let defs = ctx.index.definitions(&up);
     if !defs.is_empty() {
@@ -90,7 +100,7 @@ fn target_range_for(ctx: &Ctx, uri: &Url, line: u32, start: usize, end: usize) -
     }
     let path = uri.to_file_path().ok()?;
     let bytes = std::fs::read(path).ok()?;
-    let text = erbcc_rs::logical::decode_bytes(&bytes);
+    let text = erbcc_lang::logical::decode_bytes(&bytes);
     let index = crate::text::LineIndex::new(&text);
     let line_text = index.line_text(&text, line)?;
     Some(crate::text::range_in_line(line_text, line, start, end))
@@ -173,7 +183,7 @@ pub fn prepare_rename(ctx: &Ctx, pos: Position) -> Option<PrepareRenameResponse>
 
 /// 重命名：全局函数改索引里的定义与全部调用点；`#DIM` 变量只改本文件。
 pub fn rename(ctx: &Ctx, pos: Position, new_name: &str) -> Option<WorkspaceEdit> {
-    if new_name.is_empty() || new_name.chars().any(|c| erbcc_rs::lexer::is_identifier_terminator(c)) {
+    if new_name.is_empty() || new_name.chars().any(|c| erbcc_lang::lexer::is_identifier_terminator(c)) {
         return None;
     }
     let (up, _word, _) = entity(ctx, pos)?;

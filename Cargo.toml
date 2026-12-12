@@ -1,3 +1,7 @@
+[workspace]
+members = ["crates/erbcc-lang"]
+resolver = "2"
+
 [package]
 name = "emuera-lsp"
 version = "0.2.0"
@@ -20,9 +24,10 @@ rustc-hash = "2"
 memchr = "2"
 rayon = "1"
 
-# 语义真源（唯一）：词法器 / 逻辑行读取器 / 语句解析器 / 词表 全来自 erbcc-rs。
-# path 依赖 ⇒ 编译器改一行，LSP 下次编译自动跟上；不手抄任何词表、不复刻任何判据。
-erbcc-rs = { path = "../eratw-安卓移植计划/eratw-android/tools/erbcc-rs" }
+# 语义真源：语言前端（词法器 / 逻辑行 / 语句解析 / 词表）。
+# 这是本仓 workspace 的成员 crate，由 crates/erbcc-lang/sync.py 从上游 erbcc-rs 抽取并带漂移闸。
+# 走 workspace path ⇒ clone 即可 `cargo build`，不要求同机 checkout 兄弟仓。
+erbcc-lang = { path = "crates/erbcc-lang" }
 
 [profile.release]
 opt-level = 3

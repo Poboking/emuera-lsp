@@ -1,0 +1,12 @@
+name = "ERB"
+# 不声明 tree-sitter grammar：高亮由 emuera-lsp 的 semanticTokens 提供（12 类 token）。
+# 塞一个近似 grammar 只会与语义高亮打架。
+path_suffixes = ["erb", "ERB", "erh", "ERH"]
+line_comments = ["; "]
+autoclose_before = ";:.,=}])>\""
+brackets = [
+  ["(", ")"],
+  ["[", "]"],
+  ["{", "}"],
+  ["\"", "\""],
+]

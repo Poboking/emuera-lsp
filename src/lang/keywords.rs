@@ -1,5 +1,5 @@
 //! CSV 关键字表的**可枚举投影** —— 补全 `CFLAG:夢子` 这类下标时要的是「名字列表」，
-//! 而 `erbcc_rs::keywords::KeywordTables` 只提供单点折叠 `fold(var, pos, keyword) -> Option<i64>`，
+//! 而 `erbcc_lang::keywords::KeywordTables` 只提供单点折叠 `fold(var, pos, keyword) -> Option<i64>`，
 //! 拿不出枚举。
 //!
 //! 因此这里按 `ConstantData.cs:1747-1839` 的同一条装载规则（`split(',')`、第 0 段 int、
@@ -114,7 +114,7 @@ impl KeywordIndex {
     }
 }
 
-/// 与 `erbcc_rs::keywords::KeywordTables` 对拍完全相同的那套装载规则。
+/// 与 `erbcc_lang::keywords::KeywordTables` 对拍完全相同的那套装载规则。
 fn read_family(csv_dir: &Path, base: &str) -> Vec<(String, i32)> {
     let mut rows = read_pairs(&csv_dir.join(format!("{base}.csv")));
     // `loadDataTo`：同 index 后者覆盖，最终按下标升序。
@@ -174,7 +174,7 @@ mod tests {
     fn entries_agree_with_compiler_fold() {
         let Some(root) = corpus() else { return };
         let idx = KeywordIndex::load(&root.join("CSV"));
-        let tables = erbcc_rs::keywords::KeywordTables::load(&root.join("CSV"));
+        let tables = erbcc_lang::keywords::KeywordTables::load(&root.join("CSV"));
         assert!(idx.total() > 1000, "关键字总数过少：{}", idx.total());
 
         let mut checked = 0usize;

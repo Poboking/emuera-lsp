@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: 单测 + 线协议 + release 构建
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99"
+
+      - uses: Swatinem/rust-cache@v2
+
+      # 语言前端（crates/erbcc-lang）：从上游 erbcc-rs 逐字节抽取的 9 个模块 + 词表。
+      # 上游自测里有一条断言的是**上游仓目录布局**（`erbcc_version_reads_from_core_vm_source`
+      # 要找 `core-vm` 标记文件），抽取后不适用 ⇒ 显式跳过并在这里留痕，而不是删测试。
+      - name: 语言前端自测（erbcc-lang）
+        run: cargo test -p erbcc-lang -- --skip erbcc_version_reads_from_core_vm_source
+
+      # 语言服务：判据层单测 + 线协议集成（真进程、真 Content-Length 帧）。
+      # tests/corpus.rs 的语料回归闸需要 ERATW_GAMEDIR（真实游戏语料），CI 无此数据 ⇒ 自动跳过。
+      - name: 语言服务单测 + 线协议
+        run: cargo test -p emuera-lsp
+
+      - name: release 构建
+        run: cargo build --release
+
+      - name: 上传二进制
+        uses: actions/upload-artifact@v4
+        with:
+          name: emuera-lsp-linux-x86_64
+          path: target/release/emuera-lsp
+          if-no-files-found: error

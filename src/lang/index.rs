@@ -32,6 +32,11 @@ pub struct SymbolIndex {
     files: FxHashMap<Url, FileSymbols>,
     /// 大写名 → 定义所在文件
     defs: FxHashMap<String, Vec<(Url, Definition)>>,
+    /// 文件级 `#DIM`（全局变量）→ 定义所在文件。
+    ///
+    /// 与 `defs`（函数/宏）分开存：全局变量在补全/悬停/跳转里的语义是「变量」，
+    /// 混进 `defs` 会让语义高亮把它们当函数（`known_name` 只认 `defs`）。
+    globals: FxHashMap<String, Vec<(Url, Definition)>>,
     /// 所有 `#FUNCTION` / `@` 函数名（大写）—— 语句解析器的用户方法表
     user_methods: BTreeSet<String>,
     /// 名字 → 定义它的文件数（`user_methods` 的引用计数；删文件时不必重扫全项目）
@@ -61,6 +66,18 @@ impl SymbolIndex {
     /// 名字的定义点（可能有多个：重复定义是语料里真实存在的脏东西）。
     pub fn definitions(&self, name_upper: &str) -> &[(Url, Definition)] {
         self.defs.get(name_upper).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    /// 文件级 `#DIM`（全局变量）的定义点。
+    pub fn globals(&self, name_upper: &str) -> &[(Url, Definition)] {
+        self.globals.get(name_upper).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    /// 全部全局变量名（补全用；按名字排序保证稳定）。
+    pub fn global_names(&self) -> impl Iterator<Item = &String> + '_ {
+        let mut names: Vec<&String> = self.globals.keys().collect();
+        names.sort();
+        names.into_iter()
     }
 
     /// 名字的所有引用点（含定义文件内）。
@@ -113,9 +130,15 @@ impl SymbolIndex {
             if matches!(d.kind, lex::DefKind::Function | lex::DefKind::FunctionProto) {
                 methods_here.insert(up.clone());
             }
-            // `$` 跳转标签与 `#DIM` 变量是文件级的：跨文件同名不构成同一实体。
-            if matches!(d.kind, lex::DefKind::GotoLabel | lex::DefKind::Variable) {
-                continue;
+            match d.kind {
+                // 文件级 `#DIM` = 全局变量：跨文件可见，但走单独的表。
+                lex::DefKind::Variable if d.scope == lex::VarScope::Global => {
+                    self.globals.entry(up).or_default().push((uri.clone(), d.clone()));
+                    continue;
+                }
+                // `$` 跳转标签与函数体内 `#DIM` 是文件级的：跨文件同名不构成同一实体。
+                lex::DefKind::GotoLabel | lex::DefKind::Variable => continue,
+                _ => {}
             }
             self.defs.entry(up).or_default().push((uri.clone(), d.clone()));
         }
@@ -131,10 +154,15 @@ impl SymbolIndex {
         let Some(old) = self.files.remove(uri) else { return };
         for d in &old.defs {
             let up = d.name.to_ascii_uppercase();
-            if let Some(v) = self.defs.get_mut(&up) {
+            let map = if d.kind == lex::DefKind::Variable && d.scope == lex::VarScope::Global {
+                &mut self.globals
+            } else {
+                &mut self.defs
+            };
+            if let Some(v) = map.get_mut(&up) {
                 v.retain(|(u, _)| u != uri);
                 if v.is_empty() {
-                    self.defs.remove(&up);
+                    map.remove(&up);
                 }
             }
         }
@@ -181,7 +209,7 @@ impl SymbolIndex {
             .par_iter()
             .filter_map(|p| {
                 let bytes = std::fs::read(p).ok()?;
-                let text = erbcc_rs::logical::decode_bytes(&bytes);
+                let text = erbcc_lang::logical::decode_bytes(&bytes);
                 let uri = Url::from_file_path(p).ok()?;
                 let a = lex::analyze(host, &user_methods, &p.to_string_lossy(), &text);
                 let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -232,7 +260,7 @@ pub fn collect_sources(root: &Path) -> Vec<PathBuf> {
 fn scan_function_names(path: &Path) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let Ok(bytes) = std::fs::read(path) else { return out };
-    let text = erbcc_rs::logical::decode_bytes(&bytes);
+    let text = erbcc_lang::logical::decode_bytes(&bytes);
     for line in text.lines() {
         let t = line.trim_start();
         let rest = if let Some(r) = t.strip_prefix("#FUNCTION") {
@@ -333,6 +361,31 @@ mod tests {
         let a = analyze(&host(), &BTreeSet::new(), "a.erb", "$LOOP\nJUMP $LOOP\n");
         idx.upsert(Url::parse("file:///a.erb").unwrap(), &a);
         assert!(!idx.known_name("LOOP"), "$ 标签不进全局表");
+    }
+
+    #[test]
+    fn file_scope_dim_becomes_global_and_local_dim_does_not() {
+        let mut idx = SymbolIndex::empty();
+        let g = analyze(&host(), &BTreeSet::new(), "g.erb", "#DIM GOLD\n@F\nRETURN\n");
+        idx.upsert(Url::parse("file:///g.erb").unwrap(), &g);
+        let l = analyze(&host(), &BTreeSet::new(), "l.erb", "@G\n#DIM TMP\nRETURN\n");
+        idx.upsert(Url::parse("file:///l.erb").unwrap(), &l);
+
+        assert_eq!(idx.globals("GOLD").len(), 1, "文件级 #DIM 应进全局表");
+        assert!(idx.globals("TMP").is_empty(), "函数体内 #DIM 不该进全局表");
+        assert!(!idx.known_name("GOLD"), "全局变量不该被当成函数名");
+        assert!(idx.global_names().any(|n| n == "GOLD"));
+    }
+
+    #[test]
+    fn removing_file_drops_globals_too() {
+        let mut idx = SymbolIndex::empty();
+        let uri = Url::parse("file:///g.erb").unwrap();
+        let g = analyze(&host(), &BTreeSet::new(), "g.erb", "#DIM GOLD\n@F\nRETURN\n");
+        idx.upsert(uri.clone(), &g);
+        assert_eq!(idx.globals("GOLD").len(), 1);
+        idx.remove(&uri);
+        assert!(idx.globals("GOLD").is_empty());
     }
 
     #[test]

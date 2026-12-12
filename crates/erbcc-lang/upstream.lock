@@ -1,0 +1,33 @@
+{
+  "files": {
+    "src/config.rs": "3e2fdfdde5e31c4500bc4dc14c1d2b11a96069584ca25faa0b2c7d61af41f723",
+    "src/java_unicode_upper.rs": "3a441b62729384ec67fde226ecd2df3d708b7741439232e2f3e2a239b275a5c6",
+    "src/keywords.rs": "0341db97d16b4ae35ce99aaed0894782f6a8a1ac57881fcb5d6861cb193d7472",
+    "src/lexer.rs": "b9cf1d7b2f7eb728098b5cac2ae9ca2387558b09787c06e7df0d3c2ca8ffbf59",
+    "src/logical.rs": "effc38a123e7903874679394f395d2570d29292b7ba9a2b1f7a932478ad014e6",
+    "src/scan.rs": "5a1a1cdd5203a4a3c0c343aa93979f22223af9ec4bcd13ca60580e2917fcfde9",
+    "src/stmt.rs": "ca288c957139086668352a66a9c09feb2c672ec4f3bb28fc9c03bc2a0832c307",
+    "src/tables.rs": "c8e37528ae34b3a529c44918d5d619a8e02d9ac486292c3d95ba1db37e5d620c",
+    "src/types.rs": "f244bfe9b4d0ce045fc8524585d5af6769629364a2eab283d3881123b5aaf76d",
+    "tests/data/builtins.tsv": "5b809bcc45a3948b9d2947b77e3c230aca993f49b1ea9214df76712beb1cbe7e",
+    "tests/data/fold.tsv": "0b6b0209e3bfbdbc826fde75418292328e0ac190ef2e92b5dc31b4a7d23ec8ad",
+    "tests/data/funcodes.tsv": "5a04e317c4e6eea89019cf5b09bacd860a7a6ee6270ab882b25593eacf144e93",
+    "tests/data/opcodes.tsv": "9ef44d7bb74bd9b75d6f9d943f95b400825ae3795258a1435bd9dac3ed9a9136"
+  },
+  "modules": [
+    "lexer",
+    "logical",
+    "tables",
+    "keywords",
+    "stmt",
+    "config",
+    "scan",
+    "types",
+    "java_unicode_upper"
+  ],
+  "provided": [
+    "corpus_cache"
+  ],
+  "upstream": "C:\\DSH\\eratw-安卓移植计划\\eratw-android\\tools\\erbcc-rs",
+  "upstream_rev": "0ecac1611c8f1d156be08ba3488c77b329f538f3"
+}
