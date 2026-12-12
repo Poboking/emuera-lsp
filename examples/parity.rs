@@ -14,11 +14,10 @@ use erbcc_lang::lexer::{flag, CharStream, ErbLexer, LexEnd};
 use erbcc_lang::logical::{split_lines, LogicalLineReader};
 use erbcc_lang::stmt::{FunctionTables, StmtParser};
 
-fn tables() -> FunctionTables {
-    FunctionTables::from_tsv(include_str!(
-        "../../eratw-安卓移植计划/eratw-android/tools/erbcc-rs/tests/data/funcodes.tsv"
-    ))
-    .expect("funcodes.tsv 随 erbcc-rs 仓库，必须可解析")
+fn tables() -> &'static FunctionTables {
+    // 词表由 `erbcc-lang` 编译期嵌入（crate 内 `tests/data/*.tsv`），不指向任何兄弟仓路径。
+    // 这条曾经在 CI 上把「新 clone 编不过」暴露出来：本地兄弟仓在旁边，所以编得过。
+    erbcc_lang::embedded::functables()
 }
 
 fn walk(root: &Path, out: &mut Vec<PathBuf>) {
