@@ -173,13 +173,15 @@ pub fn analyze(
                     kind: line.kind,
                 });
 
+                // 一条逻辑行只解析一次：诊断、FORM 校验、调用点都吃同一个 `StmtRecord`。
+                let parsed = parser.parse_logical_line(&renamed, line.kind, line.line_no);
                 // 1) 编译器口径诊断（列经改名映射回原文）
-                match parser.parse_logical_line(&renamed, line.kind, line.line_no) {
-                    Err(e) => out.diags.push(stmt_error_diag(&e, &line.content, &renamed, &spans, line_no)),
+                match &parsed {
+                    Err(e) => out.diags.push(stmt_error_diag(e, &line.content, &renamed, &spans, line_no)),
                     Ok(rec) => {
                         // 2) FORM 串校验：只在「语句类别确认实参是 FORM 串」时才跑格式化串词法。
-                        //    整行重词法会误报（语料实测 3,608 条），按类别分派后实测 1,122 条零误报。
-                        if let Some(d) = form_string_diag(&lexer, &rec, &line.content, &renamed, &spans, line_no) {
+                        //    整行把文本当 FORM 串会误报（语料实测 3,608 条）；按类别分派后 83,911 条零误报。
+                        if let Some(d) = form_string_diag(&lexer, rec, &line.content, &renamed, &spans, line_no) {
                             out.diags.push(d);
                         }
                     }
@@ -208,8 +210,10 @@ pub fn analyze(
                     }
                 }
 
-                // 3) 调用点
-                collect_calls(&line.content, line_no, &mut out);
+                // 3) 调用点（复用上面对同一条逻辑行的解析结果）
+                if let Ok(rec) = &parsed {
+                    collect_calls_from_record(rec, &line.content, line_no, &mut out);
+                }
 
                 if line.kind == LineKind::FunctionLabel {
                     in_function = true;
@@ -516,86 +520,82 @@ fn parse_param_list(tail: &str) -> Vec<String> {
 }
 
 /// 抽调用点：`NAME(...)`（语句位置的用户函数/内建方法）与 `CALL NAME`/`JUMP $LABEL` 一类。
-fn collect_calls(raw: &str, line_no: u32, out: &mut FileAnalysis) {
-    const LABEL_OPS: &[&str] = &[
-        "CALL", "CALLFORM", "CALLFORMF", "CALLSHARP", "TRYCALL", "TRYCALLFORM", "JUMP", "JUMPFORM",
-        "GOTO", "TRYJUMP", "TRYJUMPFORM", "TRYGOTO",
-    ];
+/// 抽调用点 —— **用编译器的语句分类**，不用「名字后面跟括号」这种启发式。
+///
+/// 为什么：`NAME(` 的文本启发式会把显示文本里的词当调用（语料 400 文件实测 74 处全是
+/// `的代表色(`、`魔法DLC(`、`TO(` 这类 FORM 文本片段），而 `StmtRecord.class` 是解析器给的
+/// 权威分类：`MethodStmt` = 内建方法或用户函数调用，`code ∈ CALL 族` = 标签跳转。
+///
+/// 动态目标（`CALLFORM` 等拼名指令）不记：静态分析拿不到真名。
+///
+/// **只收语句级调用**：`CALL NAME` / `NAME 实参`（后者是 Emuera 的语句级用户函数调用写法）。
+/// 表达式位调用（`X = NAME(1, 2)`）目前不进索引 —— 它只存在于实参原文里，要靠文本启发式捞，
+/// 而实参原文在 PRINTFORM 这类语句里是显示文本，捞出来全是假名字（语料实测 74 处）。
+fn collect_calls_from_record(
+    rec: &erbcc_lang::stmt::StmtRecord,
+    raw: &str,
+    line_no: u32,
+    out: &mut FileAnalysis,
+) {
+    // 语义要分清：`CALL FOO` 的目标是**函数** `@FOO`，`JUMP $LOOP` 的目标才是 `$` 标签。
+    // （早期把两者都记成 label_target，导致「CALL 未定义函数」被建议去创建 `$` 标签。）
+    const CALL_OPS: &[&str] = &["CALL", "CALLSHARP", "TRYCALL"];
+    const GOTO_OPS: &[&str] = &["JUMP", "GOTO", "TRYJUMP", "TRYGOTO"];
 
-    let toks = tokenize(raw);
-    let mut i = 0usize;
-    while i < toks.len() {
-        let t = &toks[i];
-        if !t.is_ident() {
-            i += 1;
-            continue;
+    let is_call = CALL_OPS.contains(&rec.code.as_str());
+    let is_goto = GOTO_OPS.contains(&rec.code.as_str());
+    let label_target = is_goto;
+    let name = if rec.class == "MethodStmt" {
+        match rec.extra.strip_prefix("label=") {
+            Some(n) if !n.is_empty() => n.to_string(),
+            _ => return,
         }
-        if i == 0 && LABEL_OPS.contains(&t.text.to_ascii_uppercase().as_str()) {
-            // 跳转目标：跳过空白后的下一个 token。名字去掉 `@`/`$` 前缀，
-            // 引用/重命名才按同一实体比对。
-            if let Some(k) = next_non_ws(&toks, i + 1) {
-                let tgt = &toks[k];
-                if tgt.is_ident() || tgt.class == TokClass::Label {
-                    let bare = tgt.text.trim_start_matches(['@', '$']).to_string();
-                    out.calls.push(CallSite {
-                        name: bare,
-                        line: line_no,
-                        start: tgt.start,
-                        end: tgt.end,
-                        argc: 0,
-                        label_target: true,
-                    });
-                }
-            }
-            i += 2;
-            continue;
+    } else if is_call || is_goto {
+        // `CALL NAME` / `CALL NAME(a, b)` / `JUMP $LOOP`：取标识符前缀（`(`/空白/`:` 等都算终止符）。
+        let Some(first) = rec.arg_text.split_whitespace().next() else { return };
+        let bare = first.trim_start_matches(['@', '$']);
+        let end = bare
+            .find(|c: char| erbcc_lang::lexer::is_identifier_terminator(c))
+            .unwrap_or(bare.len());
+        if end == 0 {
+            return;
         }
-        // `NAME(...)` —— 语句位置或表达式位置都算引用
-        if let Some(k) = next_non_ws(&toks, i + 1) {
-            if toks[k].text == "(" {
-                let argc = count_args(&toks, k);
-                out.calls.push(CallSite {
-                    name: t.text.clone(),
-                    line: line_no,
-                    start: t.start,
-                    end: t.end,
-                    argc,
-                    label_target: false,
-                });
-            }
-        }
-        i += 1;
+        bare[..end].to_string()
+    } else {
+        return;
+    };
+    if name.is_empty() {
+        return;
     }
+    let argc = if is_call || is_goto { 0 } else { count_arg_commas(&rec.arg_text) };
+    let (start, end) = match raw.find(&name) {
+        Some(s) => (s, s + name.len()),
+        None => (0, 0),
+    };
+    out.calls.push(CallSite { name, line: line_no, start, end, argc, label_target });
 }
 
-/// 跳过空白 token 的下一个 token 下标。
-fn next_non_ws(toks: &[Tok], from: usize) -> Option<usize> {
-    (from..toks.len()).find(|&i| toks[i].class != TokClass::Whitespace)
-}
-
-/// 从 `(` 开始数顶层逗号；`()` 空 ⇒ 0。
-fn count_args(toks: &[Tok], open: usize) -> i32 {
+/// 实参原文里顶层逗号数 + 1（空 ⇒ 0）；字符串与括号内的逗号不算。
+fn count_arg_commas(text: &str) -> i32 {
     let mut depth = 0i32;
     let mut commas = 0i32;
     let mut any = false;
-    for t in &toks[open..] {
-        match t.text.as_str() {
-            "(" => depth += 1,
-            ")" => {
-                depth -= 1;
-                if depth == 0 {
-                    return if any { commas + 1 } else { 0 };
-                }
+    let mut quote = false;
+    for ch in text.chars() {
+        match ch {
+            '"' => quote = !quote,
+            _ if quote => {}
+            '(' | '[' | '{' => {
+                depth += 1;
+                any = true;
             }
-            "," if depth == 1 => commas += 1,
-            _ => {
-                if depth >= 1 {
-                    any = true;
-                }
-            }
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => commas += 1,
+            c if !c.is_whitespace() => any = true,
+            _ => {}
         }
     }
-    -1
+    if any { commas + 1 } else { 0 }
 }
 
 // ---------------------------------------------------------------------------

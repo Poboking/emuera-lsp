@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::{
-    CompletionParams, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
+    CallHierarchyIncomingCallsParams, CallHierarchyOutgoingCallsParams, CallHierarchyPrepareParams,
+    CallHierarchyServerCapability, CompletionParams, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
     DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentHighlightParams,
     DocumentDiagnosticParams,
     DocumentDiagnosticReportKind, DocumentSymbolParams, DocumentSymbolResponse, FoldingRangeParams,
@@ -247,6 +248,8 @@ fn capabilities() -> ServerCapabilities {
             }),
         ),
         code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
+        // 调用层级：ERB 有 12 万个函数，「谁在调我 / 我调了谁」是最常用的导航动作。
+        call_hierarchy_provider: Some(CallHierarchyServerCapability::Simple(true)),
         // pull 诊断：VS Code 在服务端声明本能力后会用 `textDocument/diagnostic` 拉取，
         // 比 push 更贴合它的「按需刷新」模型（push 仍保留，老客户端照常可用）。
         diagnostic_provider: Some(DiagnosticServerCapabilities::Options(DiagnosticOptions {
@@ -496,6 +499,22 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
             with_ctx(world, &p.text_document.uri, |ctx| {
                 SemanticTokensResult::Tokens(semantic::range(ctx, p.range))
             })
+        }
+        "textDocument/prepareCallHierarchy" => {
+            let p: CallHierarchyPrepareParams = parse(params)?;
+            with_ctx(world, &p.text_document_position_params.text_document.uri, |ctx| {
+                nav::prepare_call_hierarchy(ctx, p.text_document_position_params.position)
+            })
+        }
+        "callHierarchy/incomingCalls" => {
+            let p: CallHierarchyIncomingCallsParams = parse(params)?;
+            let uri = p.item.uri.clone();
+            with_ctx(world, &uri, |ctx| nav::incoming_calls(ctx, &p.item))
+        }
+        "callHierarchy/outgoingCalls" => {
+            let p: CallHierarchyOutgoingCallsParams = parse(params)?;
+            let uri = p.item.uri.clone();
+            with_ctx(world, &uri, |ctx| nav::outgoing_calls(ctx, &p.item))
         }
         "textDocument/foldingRange" => {
             let p: FoldingRangeParams = parse(params)?;

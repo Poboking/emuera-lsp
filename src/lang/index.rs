@@ -344,8 +344,9 @@ mod tests {
     #[test]
     fn upsert_and_lookup_across_files() {
         let mut idx = SymbolIndex::empty();
+        // 无原型时的真实写法是 `CALL FOO`；`FOO(1)` 需要 `#FUNCTION` 原型（见下面那条用例）。
         let a1 = analyze(&host(), &BTreeSet::new(), "a.erb", "@FOO(a)\nRETURN a\n");
-        let a2 = analyze(&host(), &BTreeSet::new(), "b.erb", "FOO(1)\n");
+        let a2 = analyze(&host(), &BTreeSet::new(), "b.erb", "CALL FOO\n");
         idx.upsert(Url::parse("file:///a.erb").unwrap(), &a1);
         idx.upsert(Url::parse("file:///b.erb").unwrap(), &a2);
 
@@ -355,7 +356,24 @@ mod tests {
         assert_eq!(defs[0].1.argc, 1);
         let refs = idx.references("FOO");
         assert_eq!(refs.len(), 1);
-        assert_eq!(refs[0].1.argc, 1);
+        assert_eq!(refs[0].1.argc, 0, "`CALL FOO` 没有实参");
+    }
+
+    #[test]
+    fn function_prototype_enables_expression_style_calls() {
+        let mut idx = SymbolIndex::empty();
+        let proto = analyze(&host(), &BTreeSet::new(), "a.erb", "#FUNCTION MY_ADD(a, b)\n@MY_ADD(a, b)\nRETURN a + b\n");
+        // 只有带 `#FUNCTION` 原型时，`MY_ADD 1, 2` 才会被解析成方法调用（否则是语法错误）。
+        let mut methods = BTreeSet::new();
+        methods.insert("MY_ADD".to_string());
+        // Emuera 的**语句级**用户函数调用是 `NAME 实参`（带括号那种只在表达式位合法）。
+        let call = analyze(&host(), &methods, "b.erb", "MY_ADD 1, 2\n");
+        assert!(call.diags.is_empty(), "{:?}", call.diags);
+        idx.upsert(Url::parse("file:///a.erb").unwrap(), &proto);
+        idx.upsert(Url::parse("file:///b.erb").unwrap(), &call);
+        let refs = idx.references("MY_ADD");
+        assert_eq!(refs.len(), 1, "{:?}", refs);
+        assert_eq!(refs[0].1.argc, 2);
     }
 
     #[test]

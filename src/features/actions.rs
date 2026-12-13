@@ -189,9 +189,10 @@ mod tests {
 
     #[test]
     fn offers_stub_for_undefined_function() {
-        let (h, i, d, a) = ctx_of("MISSING(1)\n");
+        // ERB 里没有 `#FUNCTION` 原型时，函数调用只能写成 `CALL NAME`（`NAME(...)` 需要原型）。
+        let (h, i, d, a) = ctx_of("CALL MISSING\n");
         let c = Ctx::new(&h, &i, &d, &a);
-        let t = titles(code_actions(&c, Range { start: Position { line: 0, character: 0 }, end: Position { line: 0, character: 0 } }, &[]));
+        let t = titles(code_actions(&c, Range { start: Position { line: 0, character: 6 }, end: Position { line: 0, character: 6 } }, &[]));
         assert!(t.iter().any(|s| s.contains("创建函数存根")), "{t:?}");
     }
 
@@ -205,9 +206,9 @@ mod tests {
 
     #[test]
     fn suggests_near_definition_for_typo() {
-        let (h, i, d, a) = ctx_of("@PRINTLINE\nRETURN\nPRINTLIN(1)\n");
+        let (h, i, d, a) = ctx_of("@PRINTLINE\nRETURN\nCALL PRINTLIN\n");
         let c = Ctx::new(&h, &i, &d, &a);
-        let t = titles(code_actions(&c, Range { start: Position { line: 2, character: 1 }, end: Position { line: 2, character: 1 } }, &[]));
+        let t = titles(code_actions(&c, Range { start: Position { line: 2, character: 6 }, end: Position { line: 2, character: 6 } }, &[]));
         assert!(t.iter().any(|s| s.contains("改为相近的定义")), "{t:?}");
     }
 

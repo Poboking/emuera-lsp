@@ -4,7 +4,8 @@
 //! 走 [`crate::lang::lex::FileAnalysis`]。位置一律经 [`crate::text`] 换算成 UTF-16。
 
 use lsp_types::{
-    DocumentHighlight, DocumentHighlightKind, DocumentSymbol, FoldingRange, FoldingRangeKind,
+    CallHierarchyIncomingCall, CallHierarchyItem, CallHierarchyOutgoingCall, DocumentHighlight,
+    DocumentHighlightKind, DocumentSymbol, FoldingRange, FoldingRangeKind,
     GotoDefinitionResponse, Location, LocationLink, Position, PrepareRenameResponse, Range,
     SelectionRange, SymbolInformation, SymbolKind, TextEdit, Url, WorkspaceEdit,
 };
@@ -465,4 +466,152 @@ pub fn selection_range(ctx: &Ctx, pos: Position) -> Option<SelectionRange> {
         }
     }
     Some(sel)
+}
+// ---------------------------------------------------------------------------
+// 调用层级（call hierarchy）
+// ---------------------------------------------------------------------------
+
+/// 一行属于哪个 `@` 函数（返回该函数定义；文件级代码返回 `None`）。
+fn enclosing_function<'a>(
+    defs: &'a [crate::lang::lex::Definition],
+    line: u32,
+) -> Option<&'a crate::lang::lex::Definition> {
+    defs.iter()
+        .filter(|d| d.kind == DefKind::Function && d.decl_line <= line)
+        .max_by_key(|d| d.decl_line)
+}
+
+/// 一条定义 → `CallHierarchyItem`（跨文件时用 filecache 取行文本算列）。
+fn item_of(
+    ctx: &Ctx,
+    uri: &Url,
+    def: &crate::lang::lex::Definition,
+    container: Option<String>,
+) -> Option<CallHierarchyItem> {
+    let range = target_range_for(ctx, uri, def.decl_line, def.start, def.end)?;
+    Some(CallHierarchyItem {
+        name: def.name.clone(),
+        kind: SymbolKind::FUNCTION,
+        tags: None,
+        detail: Some(if def.argc >= 0 { format!("{} 个形参", def.argc) } else { "无原型".into() }),
+        uri: uri.clone(),
+        range,
+        selection_range: range,
+        data: None,
+    })
+}
+
+/// `textDocument/prepareCallHierarchy`
+pub fn prepare_call_hierarchy(ctx: &Ctx, pos: Position) -> Option<Vec<CallHierarchyItem>> {
+    let up = entity(ctx, pos)?.0;
+    // 1) 本文件定义
+    if let Some(d) = ctx.analysis.defs.iter().find(|d| {
+        d.kind == DefKind::Function && d.name.eq_ignore_ascii_case(&up)
+    }) {
+        return item_of(ctx, &ctx.doc.uri, d, None).map(|i| vec![i]);
+    }
+    // 2) 项目索引
+    if let Some((uri, d)) = ctx.index.definitions(&up).first() {
+        return item_of(ctx, uri, d, None).map(|i| vec![i]);
+    }
+    // 3) 光标在函数体内但词不是函数名 ⇒ 退化成「所在函数」
+    let d = enclosing_function(&ctx.analysis.defs, pos.line)?;
+    item_of(ctx, &ctx.doc.uri, d, None).map(|i| vec![i])
+}
+
+/// `callHierarchy/incomingCalls`：谁在调用它。调用者的「所在函数」从索引里的定义行推断。
+pub fn incoming_calls(ctx: &Ctx, item: &CallHierarchyItem) -> Vec<CallHierarchyIncomingCall> {
+    let mut out: Vec<CallHierarchyIncomingCall> = Vec::new();
+    // 当前文档：索引只在 didSave 时并入，正在编辑的文件必须先看眼前这份分析。
+    let cur_uri = ctx.doc.uri.clone();
+    let cur_calls: Vec<crate::lang::lex::CallSite> = ctx
+        .analysis
+        .calls
+        .iter()
+        .filter(|c| c.name.eq_ignore_ascii_case(&item.name))
+        .cloned()
+        .collect();
+    for call in cur_calls {
+        let Some(caller) = enclosing_function(&ctx.analysis.defs, call.line).cloned() else { continue };
+        let Some(from) = item_of(ctx, &cur_uri, &caller, None) else { continue };
+        let Some(range) = target_range_for(ctx, &cur_uri, call.line, call.start, call.end) else { continue };
+        match out.iter_mut().find(|c| c.from.name == from.name && c.from.uri == from.uri) {
+            Some(existing) => existing.from_ranges.push(range),
+            None => out.push(CallHierarchyIncomingCall { from, from_ranges: vec![range] }),
+        }
+    }
+    for (uri, call) in ctx.index.references(&item.name.to_ascii_uppercase()) {
+        let caller = ctx
+            .index
+            .file(&uri)
+            .and_then(|f| enclosing_function(&f.defs, call.line).cloned());
+        let Some(caller) = caller else { continue };
+        let Some(from) = item_of(ctx, &uri, &caller, None) else { continue };
+        let Some(range) = target_range_for(ctx, &uri, call.line, call.start, call.end) else { continue };
+        match out.iter_mut().find(|c| c.from.name == from.name && c.from.uri == from.uri) {
+            Some(existing) => existing.from_ranges.push(range),
+            None => out.push(CallHierarchyIncomingCall { from, from_ranges: vec![range] }),
+        }
+    }
+    out.sort_by(|a, b| a.from.name.cmp(&b.from.name));
+    out
+}
+
+/// `callHierarchy/outgoingCalls`：它调用了谁（只从当前文档的分析里取 —— 目标文件没打开时
+/// 也只有索引的函数名，够用于导航）。
+pub fn outgoing_calls(ctx: &Ctx, item: &CallHierarchyItem) -> Vec<CallHierarchyOutgoingCall> {
+    let Some(def) = ctx
+        .analysis
+        .defs
+        .iter()
+        .find(|d| d.kind == DefKind::Function && d.name.eq_ignore_ascii_case(&item.name))
+    else {
+        return Vec::new();
+    };
+    // 函数体范围：下一个 `@` 之前
+    let end_line = ctx
+        .analysis
+        .defs
+        .iter()
+        .filter(|d| d.kind == DefKind::Function && d.decl_line > def.decl_line)
+        .map(|d| d.decl_line)
+        .min()
+        .unwrap_or(ctx.doc.line_count());
+
+    let mut out: Vec<CallHierarchyOutgoingCall> = Vec::new();
+    for call in ctx
+        .analysis
+        .calls
+        .iter()
+        .filter(|c| c.line >= def.decl_line && c.line < end_line)
+    {
+        let up = call.name.to_ascii_uppercase();
+        let Some((uri, target)) = ctx
+            .analysis
+            .defs
+            .iter()
+            .find(|d| d.kind == DefKind::Function && d.name.eq_ignore_ascii_case(&call.name))
+            .map(|d| (ctx.doc.uri.clone(), d.clone()))
+            .or_else(|| {
+                ctx.index
+                    .definitions(&up)
+                    .first()
+                    .map(|(u, d)| (u.clone(), d.clone()))
+            })
+        else {
+            continue;
+        };
+        let Some(to) = item_of(ctx, &uri, &target, None) else { continue };
+        let Some(range) = ctx.doc.line(call.line).map(|l| {
+            crate::text::range_in_line(l, call.line, call.start, call.end)
+        }) else {
+            continue;
+        };
+        match out.iter_mut().find(|c| c.to.name == to.name && c.to.uri == to.uri) {
+            Some(existing) => existing.from_ranges.push(range),
+            None => out.push(CallHierarchyOutgoingCall { to, from_ranges: vec![range] }),
+        }
+    }
+    out.sort_by(|a, b| a.to.name.cmp(&b.to.name));
+    out
 }

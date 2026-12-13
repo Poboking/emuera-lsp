@@ -258,6 +258,52 @@ fn pull_diagnostics_and_unknown_method_are_client_friendly() {
 }
 
 #[test]
+fn call_hierarchy_walks_both_directions() {
+    let mut c = Client::spawn();
+    let root = temp_root("callh");
+    c.initialize(Some(file_uri(&root, "x.ERB")));
+    let uri = file_uri(&root, "callh.ERB");
+    let text = "@CALLER\nCALL CALLEE\nRETURN\n@CALLEE\nRETURN 1\n";
+    c.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "erb", "version": 1, "text": text}}),
+    );
+    let _ = c.wait_for(|m| {
+        m.get("method").and_then(|x| x.as_str()) == Some("textDocument/publishDiagnostics")
+    });
+
+    // 光标在 `@CALLEE` 上 → 得到 CALLEE 这一项
+    let prep = c.request(
+        "textDocument/prepareCallHierarchy",
+        json!({"textDocument": {"uri": uri}, "position": {"line": 3, "character": 2}}),
+    );
+    let items = prep["result"].as_array().cloned().unwrap_or_default();
+    assert_eq!(items.len(), 1, "{prep}");
+    assert_eq!(items[0]["name"], "CALLEE");
+    assert_eq!(items[0]["kind"], 12, "SymbolKind::Function = 12");
+
+    // 谁在调 CALLEE → CALLER
+    let inc = c.request("callHierarchy/incomingCalls", json!({"item": items[0]}));
+    let calls = inc["result"].as_array().cloned().unwrap_or_default();
+    assert_eq!(calls.len(), 1, "{inc}");
+    assert_eq!(calls[0]["from"]["name"], "CALLER");
+    assert_eq!(calls[0]["fromRanges"].as_array().map(|a| a.len()), Some(1));
+
+    // CALLER 调了谁 → CALLEE
+    let caller_item = json!({
+        "name": "CALLER",
+        "kind": 12,
+        "uri": uri,
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 7}},
+        "selectionRange": {"start": {"line": 0, "character": 1}, "end": {"line": 0, "character": 7}},
+    });
+    let outg = c.request("callHierarchy/outgoingCalls", json!({"item": caller_item}));
+    let outs = outg["result"].as_array().cloned().unwrap_or_default();
+    assert_eq!(outs.len(), 1, "{outg}");
+    assert_eq!(outs[0]["to"]["name"], "CALLEE");
+}
+
+#[test]
 fn incremental_change_replaces_diagnostics() {
     let mut c = Client::spawn();
     let root = temp_root("inc");
