@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.99"
 description = "Emuera ERB language frontend: lexer, logical-line reader, statement parser and word tables (extracted from erbcc-rs)"
 license = "MIT"
+# 许可正文随包带（下面 LICENSE 文件由 cargo 自动收进包内），SPDX 字段用 license（推荐，别与 license-file 同时给）。
 repository = "https://github.com/Poboking/emuera-lsp"
 keywords = ["emuera", "erb", "lexer", "parser", "language"]
 categories = ["parser-implementations"]
