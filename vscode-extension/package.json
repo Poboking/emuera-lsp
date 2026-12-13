@@ -1,0 +1,67 @@
+{
+  "name": "emuera-erb",
+  "displayName": "Emuera ERB",
+  "description": "Emuera ERB 语言支持：诊断、补全、悬停、跳转、语义高亮（由 emuera-lsp 提供）",
+  "version": "0.1.0",
+  "publisher": "Poboking",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/Poboking/emuera-lsp" },
+  "engines": { "vscode": "^1.82.0" },
+  "categories": ["Programming Languages", "Linters"],
+  "keywords": ["emuera", "erb", "eratw", "language-server"],
+  "activationEvents": ["onLanguage:erb"],
+  "main": "./out/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "erb",
+        "aliases": ["ERB", "Emuera ERB"],
+        "extensions": [".erb", ".ERB", ".erh", ".ERH", ".erd", ".ERD"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "erb",
+        "scopeName": "source.erb",
+        "path": "./syntaxes/erb.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Emuera ERB",
+      "properties": {
+        "emueraLsp.serverPath": {
+          "type": "string",
+          "default": "emuera-lsp",
+          "markdownDescription": "`emuera-lsp` 可执行文件路径。留默认值表示从 `PATH` 查找。"
+        },
+        "emueraLsp.debounceMs": {
+          "type": "number",
+          "default": 120,
+          "minimum": 10,
+          "maximum": 2000,
+          "markdownDescription": "按键后多久跑诊断（毫秒）。大文件可调大到 200–300。"
+        },
+        "emueraLsp.trace.server": {
+          "type": "string",
+          "enum": ["off", "messages", "verbose"],
+          "default": "off",
+          "description": "LSP 报文跟踪（排障用）。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "vscode:prepublish": "npm run compile"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.82.0",
+    "@types/node": "^20.0.0",
+    "typescript": "^5.4.0"
+  }
+}

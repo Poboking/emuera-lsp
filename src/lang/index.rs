@@ -55,6 +55,20 @@ impl SymbolIndex {
         &self.user_methods
     }
 
+    /// 名字前缀区间（`BTreeSet::range`，O(log n + 命中数)）。
+    ///
+    /// 全项目 12 万用户函数 —— 补全若线性挑前缀，每次按键都要 `to_uppercase` 12 万次。
+    /// 这里靠 `user_methods` 的有序性直接切区间；`prefix` 需已大写，空 = 全量。
+    pub fn methods_with_prefix<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = &'a String> + 'a {
+        let set = &self.user_methods;
+        let upper = prefix.to_string();
+        set.range(upper.clone()..)
+            .take_while(move |n| n.starts_with(&upper))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }

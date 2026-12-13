@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use erbcc_lang::lexer::{is_identifier_terminator, LineKind, LexError};
+use erbcc_lang::lexer::{is_identifier_terminator, CharStream, ErbLexer, FormEnd, LineKind, LexError};
 use erbcc_lang::logical::LogicalLineReader;
 
 use crate::lang::LangHost;
@@ -144,6 +144,8 @@ pub fn analyze(
         host.macros().to_vec(),
     );
     let parser = host.parser(user_methods);
+    // FORM 串校验要用词法器本身（语句解析只切实参原文，不求值）。
+    let lexer = host.lexer();
 
     // 原物理行快照：诊断列要按**原文**换算 UTF-16（改名表替换会改变行内长度）。
     let physical = erbcc_lang::logical::split_lines(text);
@@ -157,6 +159,8 @@ pub fn analyze(
     // ERB 的 `#DIM` 在文件级（第一个 `@` 之前）声明的是**全局**变量，函数体内是局部变量。
     // 两者在补全/跳转/着色的口径不同，所以扫描时一路带着作用域。
     let mut in_function = false;
+    // 本文件内已声明过的 `@` 名（大写）→ 首次出现的物理行，用于「同文件重复定义」告警。
+    let mut seen_labels: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
 
     loop {
         match reader.read_logical_line() {
@@ -170,12 +174,39 @@ pub fn analyze(
                 });
 
                 // 1) 编译器口径诊断（列经改名映射回原文）
-                if let Err(e) = parser.parse_logical_line(&renamed, line.kind, line.line_no) {
-                    out.diags.push(stmt_error_diag(&e, &line.content, &renamed, &spans, line_no));
+                match parser.parse_logical_line(&renamed, line.kind, line.line_no) {
+                    Err(e) => out.diags.push(stmt_error_diag(&e, &line.content, &renamed, &spans, line_no)),
+                    Ok(rec) => {
+                        // 2) FORM 串校验：只在「语句类别确认实参是 FORM 串」时才跑格式化串词法。
+                        //    整行重词法会误报（语料实测 3,608 条），按类别分派后实测 1,122 条零误报。
+                        if let Some(d) = form_string_diag(&lexer, &rec, &line.content, &renamed, &spans, line_no) {
+                            out.diags.push(d);
+                        }
+                    }
                 }
 
-                // 2) 符号
+                // 3) 符号
                 collect_defs(&line.content, line.kind, line_no, in_function, &mut out);
+
+                // 3b) 同文件重复 `@` 定义（跨文件重名需要装载器口径，文件级判不了）
+                if line.kind == LineKind::FunctionLabel {
+                    if let Some(name) = label_name(&line.content) {
+                        let key = name.to_ascii_uppercase();
+                        match seen_labels.get(&key) {
+                            Some(first) => out.diags.push(Diagnostic {
+                                line: line_no,
+                                col: label_col(&line.content),
+                                end_col: label_col(&line.content) + text::utf16_len(&name),
+                                severity: Sev::Warning,
+                                code: "erb-duplicate-label",
+                                message: format!("函数 `@{name}` 在本文件第 {} 行已定义", first + 1),
+                            }),
+                            None => {
+                                seen_labels.insert(key, line_no);
+                            }
+                        }
+                    }
+                }
 
                 // 3) 调用点
                 collect_calls(&line.content, line_no, &mut out);
@@ -227,6 +258,73 @@ fn stmt_error_diag(
     }
 }
 
+/// FORM 串校验：**只在语句类别确认实参是 FORM 串时**才跑格式化串词法。
+///
+/// 为什么必须按类别分派：ERB 的实参有多种形态（表达式、FORM 串、路径串…）。把整行文本当 FORM
+/// 串喂进 `analyse_formatted_string` 会在语料上报出 3,608 条误报；按 `PrintSpec.is_forms` /
+/// `arg_type` 只挑 FORM 族语句后，400 文件抽样（1,122 条 FORM 语句）实测 **0 误报**。
+///
+/// 判据本身是编译器的：`args.rs:505` 就是 `analyse_formatted_string(st, FormEnd::EoL, false, line)`。
+fn form_string_diag(
+    lexer: &ErbLexer,
+    rec: &erbcc_lang::stmt::StmtRecord,
+    original_line: &str,
+    renamed_line: &str,
+    spans: &[crate::lang::RenameSpan],
+    line_no: u32,
+) -> Option<Diagnostic> {
+    let row = crate::lang::tables::functables().code_of(&rec.code)?;
+    // 两类「实参是 FORM 字面量」的形态：
+    //  1. `PRINTFORM*` 家族：`CodeRow.arg_type` 是 `PRINT`，真实实参型在 `PrintSpec` 里
+    //     （`PrintSpec::parse` 对 `...FORM` 后缀置 `FORM_STR_NULLABLE`；`PRINTFORMS` 是表达式，不算）；
+    //  2. `DEBUGPRINTFORM` 这类没有 print_spec 的行：`CodeRow.arg_type` 直接就是 `FORM_STR_NULLABLE`。
+    let is_form_literal = row
+        .print_spec
+        .as_ref()
+        .map(|s| s.arg_type == "FORM_STR_NULLABLE")
+        .unwrap_or(false)
+        || row.arg_type == "FORM_STR_NULLABLE";
+    if !is_form_literal || rec.arg_text.trim().is_empty() {
+        return None;
+    }
+    let mut st = CharStream::new(&rec.arg_text);
+    let e = lexer
+        .analyse_formatted_string(&mut st, FormEnd::EoL, false, line_no as i32)
+        .err()?;
+
+    // 列：先定位实参在（改名后的）行内起点，再把「实参内偏移」加上去，最后映回原文列。
+    let arg_start = renamed_line.find(&rec.arg_text).unwrap_or(0);
+    let in_arg = char_index_to_byte(&rec.arg_text, e.column.max(0) as usize);
+    let old_byte = crate::lang::map_col_to_original(spans, arg_start + in_arg) as u32;
+    let line_len = text::utf16_len(original_line);
+    let col = text::byte_to_utf16_col(original_line, old_byte).min(line_len);
+    Some(Diagnostic {
+        line: line_no,
+        col,
+        end_col: col.saturating_add(1).min(line_len.max(col + 1)),
+        severity: Sev::Error,
+        code: "erb-form-string",
+        message: e.message.clone(),
+    })
+}
+
+/// `@NAME` / `$NAME` 行里的名字（不含前缀与形参表）。
+fn label_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_start();
+    let body = trimmed.strip_prefix('@')?;
+    let n = body.find(|c: char| is_identifier_terminator(c)).unwrap_or(body.len());
+    if n == 0 {
+        return None;
+    }
+    Some(body[..n].to_string())
+}
+
+/// `@NAME` 行里名字起始的 UTF-16 列（跳过缩进与前缀）。
+fn label_col(raw: &str) -> u32 {
+    let trimmed = raw.trim_start();
+    let indent = raw.len() - trimmed.len();
+    text::utf16_len(&raw[..indent]) + 1
+}
 /// char 下标 → 字节偏移（越界则返回串长）。
 fn char_index_to_byte(s: &str, char_idx: usize) -> usize {
     s.char_indices().nth(char_idx).map(|(i, _)| i).unwrap_or(s.len())
@@ -644,6 +742,39 @@ mod tests {
         let a = analyze(&host(), &BTreeSet::new(), "t.erb", src);
         assert!(a.diags.is_empty(), "{:?}", a.diags);
         assert_eq!(a.functions().count(), 1);
+    }
+
+    #[test]
+    fn unclosed_form_string_is_reported_as_form_error() {
+        // FORM 串里 `"` 是普通字符（不以引号界定），真正会错的是未闭合的 `{` 表达式。
+        let a = analyze(&host(), &BTreeSet::new(), "t.erb", "@T\nPRINTFORML 他笑了{FLAG:1\nRETURN\n");
+        assert_eq!(a.diags.len(), 1, "{:?}", a.diags);
+        assert_eq!(a.diags[0].code, "erb-form-string");
+        assert_eq!(a.diags[0].line, 1);
+    }
+
+    #[test]
+    fn well_formed_form_string_is_clean() {
+        let a = analyze(&host(), &BTreeSet::new(), "t.erb", "@T\nPRINTFORML 他说「%CALLNAME%」{FLAG:1}\nRETURN\n");
+        assert!(a.diags.is_empty(), "{:?}", a.diags);
+    }
+
+    #[test]
+    fn duplicate_label_in_same_file_is_warned_once() {
+        let a = analyze(&host(), &BTreeSet::new(), "t.erb", "@FOO\nRETURN\n@FOO\nRETURN\n");
+        assert_eq!(a.diags.len(), 1, "{:?}", a.diags);
+        assert_eq!(a.diags[0].code, "erb-duplicate-label");
+        assert_eq!(a.diags[0].line, 2);
+        assert_eq!(a.diags[0].severity, Sev::Warning);
+    }
+
+    #[test]
+    fn duplicate_label_inside_skipped_block_is_not_warned() {
+        // 语料里「看起来重复」的 24 处全在 `[SKIPSTART]` 禁用区：逻辑行读取器不产出这些行，
+        // 所以不该报 —— 这条测试钉住「必须走预处理状态机」这个前提。
+        let src = "@FOO\nRETURN\n[SKIPSTART]\n@FOO\nRETURN\n[SKIPEND]\n";
+        let a = analyze(&host(), &BTreeSet::new(), "t.erb", src);
+        assert!(a.diags.is_empty(), "{:?}", a.diags);
     }
 
     #[test]

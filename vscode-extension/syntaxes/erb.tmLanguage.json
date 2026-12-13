@@ -1,0 +1,49 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "ERB",
+  "scopeName": "source.erb",
+  "comment": "刻意只覆盖「词法形态」（注释/字符串/数字/标签/声明），不列指令与内建函数名单 —— 那些由 emuera-lsp 的 semanticTokens 提供，词表只该有一份。",
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#label" },
+    { "include": "#directive" },
+    { "include": "#string" },
+    { "include": "#number" },
+    { "include": "#semicolon-command" }
+  ],
+  "repository": {
+    "comment": {
+      "match": "(^|\\s)(;.*)$",
+      "captures": { "2": { "name": "comment.line.semicolon.erb" } }
+    },
+    "label": {
+      "match": "^\\s*(@|\\$)([A-Za-z_][A-Za-z0-9_]*|[^\\s(]+)",
+      "captures": {
+        "1": { "name": "punctuation.definition.label.erb" },
+        "2": { "name": "entity.name.function.erb" }
+      }
+    },
+    "directive": {
+      "match": "^\\s*(#)([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": { "name": "punctuation.definition.directive.erb" },
+        "2": { "name": "keyword.control.directive.erb" }
+      }
+    },
+    "string": {
+      "name": "string.quoted.double.erb",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [{ "name": "constant.character.escape.erb", "match": "\\\\." }]
+    },
+    "number": {
+      "match": "\\b\\d+(\\.\\d+)?\\b",
+      "name": "constant.numeric.erb"
+    },
+    "semicolon-command": {
+      "comment": "调试记号：`;!;` / `;^;` / `;#;` 是 Emuera 的调试输出开关，不是注释。",
+      "match": "(;!;|;\\^;|;#;)",
+      "name": "keyword.other.debug-marker.erb"
+    }
+  }
+}

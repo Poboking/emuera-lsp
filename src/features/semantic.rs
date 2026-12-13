@@ -57,6 +57,22 @@ const M_DECLARATION: u32 = 1 << 0;
 const M_GLOBAL: u32 = 1 << 3;
 
 pub fn full(ctx: &Ctx) -> SemanticTokens {
+    SemanticTokens { result_id: None, data: encode(ctx, 0, ctx.doc.line_count()) }
+}
+
+/// 区间版本（`textDocument/semanticTokens/range`）：只编码请求覆盖的行。
+///
+/// 为什么需要：52k 行 / 2.3 MB 的文件整篇 64 万 token（响应体约 10 MB），滚动时客户端更愿意按
+/// 可见区拉取。声明 `range: true` 后 VS Code 会优先走这条；服务端只算被问到的那几十行。
+///
+/// 编码口径与全文版**完全一致**：`delta_line` 始终相对上一 token 的绝对行（首个 token 相对 0），
+/// 所以跳过起始行之前的行不影响结果。
+pub fn range(ctx: &Ctx, r: lsp_types::Range) -> SemanticTokens {
+    let end = (r.end.line.saturating_add(1)).min(ctx.doc.line_count());
+    SemanticTokens { result_id: None, data: encode(ctx, r.start.line.min(end), end) }
+}
+
+fn encode(ctx: &Ctx, from_line: u32, to_line: u32) -> Vec<SemanticToken> {
     let mut data: Vec<SemanticToken> = Vec::new();
     let mut prev_line = 0u32;
     let mut prev_start = 0u32;
@@ -70,7 +86,7 @@ pub fn full(ctx: &Ctx) -> SemanticTokens {
     let opcodes = tables::opcodes();
     let functables = tables::functables();
 
-    for line_no in 0..ctx.doc.line_count() {
+    for line_no in from_line..to_line {
         let Some(text) = ctx.doc.line(line_no) else { continue };
         let toks = tokenize(text);
         let first_word = toks
@@ -108,7 +124,7 @@ pub fn full(ctx: &Ctx) -> SemanticTokens {
             prev_start = start;
         }
     }
-    SemanticTokens { result_id: None, data }
+    data
 }
 
 #[allow(clippy::too_many_arguments)]

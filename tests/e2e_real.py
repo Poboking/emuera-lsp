@@ -114,8 +114,13 @@ def main():
     # 请求类能力
     for method, params in [
         ("textDocument/completion", {"textDocument": {"uri": uri}, "position": {"line": mid, "character": 4}}),
+        ("textDocument/completion", {"textDocument": {"uri": uri}, "position": {"line": mid, "character": 4}}),
+        ("textDocument/diagnostic", {"textDocument": {"uri": uri}}),
+        ("textDocument/semanticTokens/full", {"textDocument": {"uri": uri}}),
+        ("textDocument/semanticTokens/range", {"textDocument": {"uri": uri}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 100, "character": 0}}}),
         ("textDocument/hover", {"textDocument": {"uri": uri}, "position": {"line": mid, "character": 4}}),
         ("textDocument/semanticTokens/full", {"textDocument": {"uri": uri}}),
+        ("textDocument/semanticTokens/range", {"textDocument": {"uri": uri}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 100, "character": 0}}}),
         ("textDocument/documentSymbol", {"textDocument": {"uri": uri}}),
         ("workspace/symbol", {"query": "M_KOJO"}),
     ]:

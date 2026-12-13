@@ -128,6 +128,9 @@ fn initialize_advertises_full_capability_set() {
     assert!(caps["semanticTokensProvider"].is_object());
     assert!(caps["foldingRangeProvider"].is_boolean() || caps["foldingRangeProvider"].is_object());
     assert!(caps["signatureHelpProvider"].is_object());
+    // pull 诊断：VS Code 走这条；老客户端仍可用 push。
+    assert!(caps["diagnosticProvider"].is_object(), "{caps}");
+    assert_eq!(caps["diagnosticProvider"]["interFileDependencies"], false);
     assert!(caps["renameProvider"].is_object() || caps["renameProvider"].is_boolean());
     let legend = &caps["semanticTokensProvider"]["legend"]["tokenTypes"];
     assert!(legend.as_array().map(|a| a.len()).unwrap_or(0) >= 10, "{legend}");
@@ -226,6 +229,32 @@ fn hover_and_semantic_tokens_answer_over_wire() {
     );
     let syms = symbols["result"].as_array().cloned().unwrap_or_default();
     assert!(syms.iter().any(|s| s["name"] == "F"), "{syms:?}");
+}
+
+#[test]
+fn pull_diagnostics_and_unknown_method_are_client_friendly() {
+    let mut c = Client::spawn();
+    let root = temp_root("pull");
+    c.initialize(Some(file_uri(&root, "x.ERB")));
+    let uri = file_uri(&root, "pull.ERB");
+    c.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "erb", "version": 1, "text": "{\nPRINT 1\n"}}),
+    );
+    let _ = c.wait_for(|m| {
+        m.get("method").and_then(|x| x.as_str()) == Some("textDocument/publishDiagnostics")
+    });
+
+    // pull 模型：结果必须与 push 一致（同一份 FileAnalysis 的投影）
+    let rep = c.request("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    let items = rep["result"]["items"].as_array().cloned().unwrap_or_default();
+    assert_eq!(items.len(), 1, "{rep}");
+    assert_eq!(items[0]["source"], "emuera-lsp");
+
+    // 未实现的方法：回 null，不回 MethodNotFound（否则客户端会刷错误）
+    let unknown = c.request("textDocument/inlayHint", json!({"textDocument": {"uri": uri}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}}));
+    assert!(unknown.get("error").is_none(), "不该是错误响应：{unknown}");
+    assert!(unknown["result"].is_null(), "应为 null：{unknown}");
 }
 
 #[test]

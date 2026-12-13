@@ -19,13 +19,15 @@ use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestI
 use lsp_types::{
     CompletionParams, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
     DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentHighlightParams,
-    DocumentSymbolParams, DocumentSymbolResponse, FoldingRangeParams, GotoDefinitionParams,
+    DocumentDiagnosticParams,
+    DocumentDiagnosticReportKind, DocumentSymbolParams, DocumentSymbolResponse, FoldingRangeParams,
+    FullDocumentDiagnosticReport, GotoDefinitionParams,
     HoverParams, InitializeParams, InitializeResult, Position, PublishDiagnosticsParams,
     ReferenceParams, RenameParams, SelectionRange, SelectionRangeParams, SemanticTokensParams,
-    SemanticTokensResult, ServerCapabilities, ServerInfo, SignatureHelpParams,
+    SemanticTokensRangeParams, SemanticTokensResult, ServerCapabilities, ServerInfo, SignatureHelpParams,
     TextDocumentPositionParams, Url, WorkspaceSymbolParams,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::RwLock;
 
 use crate::analyze::AnalysisCache;
@@ -46,6 +48,17 @@ enum Event {
     IndexProgress(usize, usize),
 }
 
+/// 语义高亮缓存条目：同一「文档版本 + 项目代数 + 索引规模」下，整篇编码结果可直接复用。
+///
+/// 为什么值得缓存：508 行的文件一次 `semantic::full` 要重跑分词 + 分类 + 编码，而 VS Code 会在
+/// 光标移动、滚动、主题切换时反复请求 `semanticTokens/full`（结果集与上一次完全相同）。
+struct TokenCache {
+    version: i32,
+    epoch: u64,
+    index_sig: (usize, usize),
+    data: Arc<Vec<lsp_types::SemanticToken>>,
+}
+
 struct World {
     sender: Sender<Message>,
     /// 内部事件通道（后台索引回灌）
@@ -60,6 +73,8 @@ struct World {
     root: Option<PathBuf>,
     index_inflight: bool,
     shutdown: bool,
+    /// 语义高亮缓存（按 URL 存一份最新版本）
+    tokens: FxHashMap<Url, TokenCache>,
 }
 
 /// 入口：跑 stdio 服务直到 `exit`。
@@ -100,6 +115,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         root: root.clone(),
         index_inflight: false,
         shutdown: false,
+        tokens: FxHashMap::default(),
     };
 
     if let Some(r) = &root {
@@ -225,11 +241,20 @@ fn capabilities() -> ServerCapabilities {
             SemanticTokensServerCapabilities::SemanticTokensOptions(SemanticTokensOptions {
                 legend: semantic::legend(),
                 full: Some(SemanticTokensFullOptions::Bool(true)),
-                range: Some(false),
+                // 支持按区间拉取：大文件（52k 行 ≈ 64 万 token）滚动时不至于整篇传。
+                range: Some(true),
                 ..Default::default()
             }),
         ),
         code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
+        // pull 诊断：VS Code 在服务端声明本能力后会用 `textDocument/diagnostic` 拉取，
+        // 比 push 更贴合它的「按需刷新」模型（push 仍保留，老客户端照常可用）。
+        diagnostic_provider: Some(DiagnosticServerCapabilities::Options(DiagnosticOptions {
+            identifier: Some(SERVER_NAME.to_string()),
+            inter_file_dependencies: false,
+            workspace_diagnostics: false,
+            work_done_progress_options: Default::default(),
+        })),
         workspace: Some(WorkspaceServerCapabilities {
             workspace_folders: Some(WorkspaceFoldersServerCapabilities {
                 supported: Some(true),
@@ -432,8 +457,44 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
         }
         "textDocument/semanticTokens/full" => {
             let p: SemanticTokensParams = parse(params)?;
+            let uri = p.text_document.uri.clone();
+            let (doc, analysis) = snapshot(world, &uri)?;
+            let epoch = crate::lang::host_epoch(&world.host);
+            let index = world.index.read().unwrap();
+            let stats = index.stats();
+            let sig = (stats.files, stats.definitions);
+            if let Some(e) = world.tokens.get(&uri) {
+                if e.version == doc.version && e.epoch == epoch && e.index_sig == sig {
+                    let data = (*e.data).clone();
+                    drop(index);
+                    return to_value(SemanticTokensResult::Tokens(lsp_types::SemanticTokens {
+                        result_id: None,
+                        data,
+                    }));
+                }
+            }
+            let ctx = Ctx::new(&world.host, &index, &doc, &analysis);
+            let tokens = semantic::full(&ctx);
+            drop(index);
+            world.tokens.insert(
+                uri,
+                TokenCache { version: doc.version, epoch, index_sig: sig, data: Arc::new(tokens.data.clone()) },
+            );
+            to_value(SemanticTokensResult::Tokens(tokens))
+        }
+        "textDocument/diagnostic" => {
+            let p: DocumentDiagnosticParams = parse(params)?;
             with_ctx(world, &p.text_document.uri, |ctx| {
-                SemanticTokensResult::Tokens(semantic::full(ctx))
+                DocumentDiagnosticReportKind::Full(FullDocumentDiagnosticReport {
+                    result_id: None,
+                    items: diagnostics_of(ctx.doc, ctx.analysis),
+                })
+            })
+        }
+        "textDocument/semanticTokens/range" => {
+            let p: SemanticTokensRangeParams = parse(params)?;
+            with_ctx(world, &p.text_document.uri, |ctx| {
+                SemanticTokensResult::Tokens(semantic::range(ctx, p.range))
             })
         }
         "textDocument/foldingRange" => {
@@ -470,7 +531,12 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
                 .unwrap_or_default();
             with_ctx(world, &uri, |ctx| actions::code_actions(ctx, range, &diags))
         }
-        _ => Err((ErrorCode::MethodNotFound as i32, format!("未实现的方法：{method}"))),
+        // 未实现的方法一律回 `null`，不回 `MethodNotFound`。
+        //
+        // 理由（兼容性）：客户端会主动发一批可选请求（`textDocument/inlayHint`、
+        // `prepareCallHierarchy`、`workspace/workspaceFolders`、`codeLens` 等）。回错误会让
+        // 一部分客户端在输出面板里刷红/弹提示，而 `null` 是协议允许的「本服务不提供」表达。
+        _ => Ok(serde_json::Value::Null),
     }
 }
 
@@ -556,6 +622,7 @@ fn handle_notification(world: &mut World, note: Notification) {
                 let uri = p.text_document.uri;
                 world.docs.close(&uri);
                 world.cache.invalidate(&uri);
+                world.tokens.remove(&uri);
                 world.dirty.remove(&uri);
                 publish_diagnostics(world, uri, Vec::new());
             }

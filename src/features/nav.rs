@@ -98,9 +98,9 @@ fn target_range_for(ctx: &Ctx, uri: &Url, line: u32, start: usize, end: usize) -
         let text = ctx.doc.line(line)?;
         return Some(crate::text::range_in_line(text, line, start, end));
     }
+    // 跨文件：走 filecache（按 mtime 失效），避免一次「查引用」把几十个大文件全读一遍。
     let path = uri.to_file_path().ok()?;
-    let bytes = std::fs::read(path).ok()?;
-    let text = erbcc_lang::logical::decode_bytes(&bytes);
+    let text = crate::filecache::read_text(&path)?;
     let index = crate::text::LineIndex::new(&text);
     let line_text = index.line_text(&text, line)?;
     Some(crate::text::range_in_line(line_text, line, start, end))

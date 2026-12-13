@@ -22,61 +22,27 @@ use crate::lang::lex::DefKind;
 use crate::lang::tables;
 
 /// `#` 指令全集（ERB 头部/函数头声明）。顺序即补全顺序。
-const SHARP_DIRECTIVES: &[(&str, &str)] = &[
-    ("#DIM", "整数变量声明"),
-    ("#DIMS", "字符串变量声明"),
-    ("#DIMR", "整数系列变量（自动成长）"),
-    ("#DIMSR", "字符串系列变量（自动成长）"),
-    ("#FUNCTION", "函数原型（带形参名）"),
-    ("#FUNCTIONS", "字符串返回函数原型"),
-    ("#FUNCTIONR", "系列返回值函数原型"),
-    ("#FUNCTIONSR", "字符串系列返回函数原型"),
-    ("#DEFINE", "编译期宏"),
-    ("#GLOBAL", "全局变量声明"),
-    ("#GLOBALS", "全局字符串变量声明"),
-    ("#SAVEDATA", "存档变量声明"),
-    ("#SAVEDATAS", "存档字符串变量声明"),
-    ("#LOCALSIZE", "局部变量容量"),
-    ("#LOCALSSIZE", "局部字符串变量容量"),
-    ("#SINGLE", "单精度浮点"),
-    ("#LATER", "延后解析"),
-    ("#PRIOR", "提前解析"),
-    ("#ONLY", "仅本函数"),
-];
+// 候选表的**内容**全在 `lang::tables`（预构建 + 按名字排序，配 `prefix_slice` 二分定位）。
+// 本模块只决定「光标在这个位置该给哪几类、按什么次序」。
 
-/// 变量族头（与项目无关，任何 ERB 都成立）。
-const FAMILY_HEADS: &[(&str, &str)] = &[
-    ("FLAG", "整数标记"),
-    ("TFLAG", "临时标记"),
-    ("CFLAG", "角色标记（可用 CSV 关键字）"),
-    ("CSTR", "角色字符串（可用 CSV 关键字）"),
-    ("TALENT", "才能（可用 CSV 关键字）"),
-    ("ABL", "能力（可用 CSV 关键字）"),
-    ("EXP", "经验（可用 CSV 关键字）"),
-    ("MARK", "刻印（可用 CSV 关键字）"),
-    ("PALAM", "调教参数（可用 CSV 关键字）"),
-    ("BASE", "基础值（可用 CSV 关键字）"),
-    ("MAXBASE", "基础值上限"),
-    ("ITEM", "所持物品（可用 CSV 关键字）"),
-    ("SOURCE", "源（可用 CSV 关键字）"),
-    ("EX", "经验值（可用 CSV 关键字）"),
-    ("EQUIP", "装备栏"),
-    ("TEQUIP", "临时装备栏"),
-    ("TCVAR", "临时角色变量"),
-    ("STAIN", "污渍（可用 CSV 关键字）"),
-    ("SAVESTR", "存档字符串"),
-    ("GLOBAL", "全局变量"),
-    ("GLOBALS", "全局字符串"),
-    ("LOCAL", "局部整数"),
-    ("LOCALS", "局部字符串"),
-    ("RESULT", "返回值"),
-    ("RESULTS", "字符串返回值"),
-    ("ARG", "实参"),
-    ("ARGS", "字符串实参"),
-    ("DAY", "日"),
-    ("TIME", "时间"),
-    ("MONEY", "所持金"),
-];
+// 类别序（`sort_text` 前缀）：数字小的先出。
+const R_STATEMENT: &str = "0";
+const R_LOCAL_VAR: &str = "1";
+const R_GLOBAL_VAR: &str = "2";
+const R_USER_FUNC: &str = "3";
+const R_BUILTIN: &str = "4";
+const R_KEYWORD: &str = "6";
+const R_SHARP: &str = "9";
+
+/// 空前缀时**不倾倒**用户函数：全项目 12 万 `@` 函数，一次回 12 万条会让客户端卡死
+/// （实测 52k 行文件上补全从 0.07 s 涨到 1.16 s、响应 126,836 条）。
+/// 用户只要输入一个字符，就会走 `BTreeSet::range` 的二分区间。
+const MAX_UNPREFIXED_FUNCS: usize = 0;
+/// 有前缀时的上限：即使命中面很宽（如 `M_` 命中数万条），也只给前若干条。
+const MAX_PREFIXED_FUNCS: usize = 400;
+/// 全局变量/关键字表的兜底上限（数量级远小于函数，但同样是客户端侧负担）。
+const MAX_VARS: usize = 200;
+const MAX_KEYWORDS: usize = 500;
 
 pub fn completion(ctx: &Ctx, pos: Position) -> CompletionResponse {
     let items = collect(ctx, pos);
@@ -90,150 +56,87 @@ fn collect(ctx: &Ctx, pos: Position) -> Vec<CompletionItem> {
         return Vec::new();
     }
 
-    // 已输入的词前缀（没有词就是空串）
-    let span = crate::text::word_span(line, pos.character);
-    let (prefix_start, prefix) = match span {
-        Some((s, e)) if e >= cursor && s <= cursor => (&line[s..cursor], &line[s..cursor]),
-        _ => ("", ""),
+    // 已输入的词前缀（光标不在词上 ⇒ 空前缀）
+    let (prefix_start, prefix) = match crate::text::word_span(line, pos.character) {
+        Some((s, e)) if e >= cursor && s <= cursor => (s, &line[s..cursor]),
+        _ => (cursor, ""),
     };
-    let _ = prefix_start;
     let prefix_upper = prefix.to_ascii_uppercase();
-
-    let before = line[..prefix_start_offset(line, cursor, prefix)].trim_end();
+    let before = line[..prefix_start].trim_end();
     let prev_char = before.chars().next_back();
-
     let mut out: Vec<CompletionItem> = Vec::new();
-    let matches = |name: &str| -> bool {
-        prefix.is_empty() || name.to_ascii_uppercase().starts_with(&prefix_upper)
-    };
 
-    // 1) `#` 指令
+    // 1) `#` 之后：只给 `#` 指令（标签带 `#`，所以前缀也要带上）
     if prev_char == Some('#') {
-        for (d, doc) in SHARP_DIRECTIVES {
-            // `matches` 比的是补全标签（含 `#`），前缀里没有 `#`，先剥掉再比。
-            if matches(d.trim_start_matches('#')) {
-                out.push(item(d, CompletionItemKind::KEYWORD, (*doc).to_string(), "0", None));
-            }
+        let want = format!("#{prefix_upper}");
+        for (name, doc) in tables::prefix_pairs(tables::sharp_directives(), &want) {
+            out.push(item(name, CompletionItemKind::KEYWORD, (*doc).to_string(), R_STATEMENT, None));
         }
         return finish(out);
     }
 
-    // 2) `FAMILY:` 之后 → 项目关键字
+    // 2) `FAMILY:` 之后：该项目 CSV/ERD 里该族的关键字（没有表就空着，不猜）
     if prev_char == Some(':') {
-        let family = before[..before.len().saturating_sub(1)].trim_end();
-        let family = crate::text::word_at(family, family.chars().count() as u32).unwrap_or("");
+        let family_head = &before[..before.len().saturating_sub(1)].trim_end();
+        let family = crate::text::word_at(family_head, family_head.chars().count() as u32).unwrap_or("");
         if let Some(entries) = ctx.host.keywords.entries(family) {
-            for (name, idx) in entries {
-                if matches(name) {
+            for (name, idx) in entries.iter().take(MAX_KEYWORDS) {
+                if prefix_upper.is_empty() || name.to_ascii_uppercase().starts_with(&prefix_upper) {
                     out.push(item(
                         name,
                         CompletionItemKind::VALUE,
                         format!("{family} 关键字 · 下标 {idx}"),
-                        "0",
+                        R_KEYWORD,
                         None,
                     ));
                 }
             }
-            return finish(out);
         }
-        // 项目没装那张表：不猜，直接给空 —— 与「未注入 = 零候选」同一条纪律。
         return finish(out);
     }
 
-    // 3) `@` 之后 → 只有用户函数
+    // 3) `@` 之后：只给用户函数
     if prev_char == Some('@') {
-        push_user_functions(ctx, &mut out, &matches, "0");
+        push_user_functions(ctx, &mut out, &prefix_upper, R_STATEMENT);
         return finish(out);
     }
 
-    let at_line_start = before.is_empty();
-    let mut rank = 0u32;
-    let next_rank = |n: &mut u32| -> String {
-        let s = format!("{n}");
-        *n += 1;
-        s
-    };
-
-    if at_line_start {
-        let r = next_rank(&mut rank);
-        for a in tables::opcodes().aliases() {
-            if matches(&a.name) {
-                out.push(item(
-                    &a.name,
-                    CompletionItemKind::KEYWORD,
-                    format!(
-                        "指令 · opcode {} · variant {}（规范名 {}）",
-                        a.opcode, a.variant, a.canonical
-                    ),
-                    &r,
-                    None,
-                ));
-            }
+    // 4) 行首（光标前只有空白）= 语句位；否则 = 表达式位
+    if before.is_empty() {
+        for (name, detail) in tables::prefix_slice(tables::alias_items(), &prefix_upper) {
+            out.push(item(name, CompletionItemKind::KEYWORD, detail.clone(), R_STATEMENT, None));
         }
-        let r = next_rank(&mut rank);
-        push_user_functions(ctx, &mut out, &matches, &r);
-        let r = next_rank(&mut rank);
-        for (name, desc) in FAMILY_HEADS {
-            if matches(name) {
-                out.push(item(name, CompletionItemKind::VARIABLE, (*desc).to_string(), &r, None));
-            }
+        push_user_functions(ctx, &mut out, &prefix_upper, R_LOCAL_VAR);
+        for (name, desc) in tables::prefix_pairs(tables::family_items(), &prefix_upper) {
+            out.push(item(name, CompletionItemKind::VARIABLE, (*desc).to_string(), R_GLOBAL_VAR, None));
         }
-        let r = next_rank(&mut rank);
-        push_local_vars(ctx, &mut out, &matches, &r);
-        let r = next_rank(&mut rank);
-        push_global_vars(ctx, &mut out, &matches, &r);
-        // 行首也允许 `#` 开头的声明行
-        if prefix.is_empty() {
-            for (d, doc) in SHARP_DIRECTIVES {
-                out.push(item(d, CompletionItemKind::KEYWORD, (*doc).to_string(), "9", None));
+        push_local_vars(ctx, &mut out, &prefix_upper, R_USER_FUNC);
+        push_global_vars(ctx, &mut out, &prefix_upper, R_BUILTIN);
+        if prefix_upper.is_empty() {
+            for (name, doc) in tables::sharp_directives() {
+                out.push(item(name, CompletionItemKind::KEYWORD, (*doc).to_string(), R_SHARP, None));
             }
         }
         return finish(out);
     }
 
-    // 4) 表达式位
-    let r = next_rank(&mut rank);
-    push_local_vars(ctx, &mut out, &matches, &r);
-    let r = next_rank(&mut rank);
-    push_global_vars(ctx, &mut out, &matches, &r);
-    let r = next_rank(&mut rank);
-    push_user_functions(ctx, &mut out, &matches, &r);
-    let r = next_rank(&mut rank);
-    for row in tables::builtins().rows() {
-        if row.placeholder || !matches(&row.name) {
-            continue;
-        }
-        out.push(item(
-            &row.name,
-            CompletionItemKind::FUNCTION,
-            format!(
-                "内建函数 · → {} · {} 参{}",
-                row.ret_type,
-                tables::arity_text(row.min_args, row.max_args),
-                if row.needs_expr_args { " · 需未求值实参" } else { "" }
-            ),
-            &r,
-            None,
-        ));
+    // 表达式位：局部变量 → 全局变量 → 用户函数 → 内建函数 → 变量族头
+    push_local_vars(ctx, &mut out, &prefix_upper, R_STATEMENT);
+    push_global_vars(ctx, &mut out, &prefix_upper, R_LOCAL_VAR);
+    push_user_functions(ctx, &mut out, &prefix_upper, R_GLOBAL_VAR);
+    for (name, detail) in tables::prefix_slice(tables::builtin_items(), &prefix_upper) {
+        out.push(item(name, CompletionItemKind::FUNCTION, detail.clone(), R_USER_FUNC, None));
     }
-    let r = next_rank(&mut rank);
-    for (name, desc) in FAMILY_HEADS {
-        if matches(name) {
-            out.push(item(name, CompletionItemKind::VARIABLE, (*desc).to_string(), &r, None));
-        }
+    for (name, desc) in tables::prefix_pairs(tables::family_items(), &prefix_upper) {
+        out.push(item(name, CompletionItemKind::VARIABLE, (*desc).to_string(), R_BUILTIN, None));
     }
     finish(out)
 }
 
-/// `prefix` 之前的字节位置（用于判断语境）。
-fn prefix_start_offset(line: &str, cursor: usize, prefix: &str) -> usize {
-    cursor.saturating_sub(prefix.len()).min(line.len())
-}
-
-/// 项目级 `#DIM`（文件级声明 = 全局变量）：跨文件可见，是 ERB 里最容易记错名字的一类。
-fn push_global_vars(ctx: &Ctx, out: &mut Vec<CompletionItem>, matches: &impl Fn(&str) -> bool, rank: &str) {
-    for name in ctx.index.global_names() {
-        if !matches(name) {
+/// 项目级 `#DIM`（文件级声明 = 全局变量）：数量远小于函数，线性过即可。
+fn push_global_vars(ctx: &Ctx, out: &mut Vec<CompletionItem>, prefix_upper: &str, rank: &str) {
+    for name in ctx.index.global_names().take(MAX_VARS) {
+        if !name.starts_with(prefix_upper) {
             continue;
         }
         let detail = ctx
@@ -246,54 +149,46 @@ fn push_global_vars(ctx: &Ctx, out: &mut Vec<CompletionItem>, matches: &impl Fn(
     }
 }
 
-fn push_local_vars(ctx: &Ctx, out: &mut Vec<CompletionItem>, matches: &impl Fn(&str) -> bool, rank: &str) {
+/// 本函数内的 `#DIM` 局部变量。
+fn push_local_vars(ctx: &Ctx, out: &mut Vec<CompletionItem>, prefix_upper: &str, rank: &str) {
     for d in ctx.analysis.variables() {
-        if matches(&d.name) {
-            out.push(item(
-                &d.name,
-                CompletionItemKind::VARIABLE,
-                format!("#DIM 声明 · 第 {} 行", d.decl_line + 1),
-                rank,
-                None,
-            ));
+        if !d.name.to_ascii_uppercase().starts_with(prefix_upper) {
+            continue;
         }
+        out.push(item(
+            &d.name,
+            CompletionItemKind::VARIABLE,
+            format!("#DIM 声明 · 第 {} 行", d.decl_line + 1),
+            rank,
+            None,
+        ));
     }
 }
 
-fn push_user_functions(ctx: &Ctx, out: &mut Vec<CompletionItem>, matches: &impl Fn(&str) -> bool, rank: &str) {
-    // 当前文件优先（含形参名），再补项目里其它文件的定义。
+/// 用户函数：本文件优先（带形参名），再取项目索引里的前缀区间（`BTreeSet::range`）。
+fn push_user_functions(ctx: &Ctx, out: &mut Vec<CompletionItem>, prefix_upper: &str, rank: &str) {
     let mut seen: rustc_hash::FxHashSet<String> = Default::default();
     for d in ctx.analysis.defs.iter() {
-        if !matches(&d.name) || !seen.insert(d.name.to_ascii_uppercase()) {
+        let up = d.name.to_ascii_uppercase();
+        if !up.starts_with(prefix_upper) || !seen.insert(up) {
             continue;
         }
-        match d.kind {
-            DefKind::Function | DefKind::FunctionProto => out.push(item(
-                &d.name,
-                CompletionItemKind::FUNCTION,
-                prototype_text(d),
-                rank,
-                None,
-            )),
-            _ => {}
+        if matches!(d.kind, DefKind::Function | DefKind::FunctionProto) {
+            out.push(item(&d.name, CompletionItemKind::FUNCTION, prototype_text(d), rank, None));
         }
     }
-    let mut names: Vec<&str> = ctx
-        .index
-        .user_methods()
-        .iter()
-        .map(|s| s.as_str())
-        .filter(|n| matches(n) && seen.insert((*n).to_string()))
-        .collect();
-    names.sort_unstable();
-    for n in names {
+    let budget = if prefix_upper.is_empty() { MAX_UNPREFIXED_FUNCS } else { MAX_PREFIXED_FUNCS };
+    for name in ctx.index.methods_with_prefix(prefix_upper).take(budget) {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
         let detail = ctx
             .index
-            .definitions(n)
+            .definitions(name)
             .first()
             .map(|(u, d)| format!("{} · {}", prototype_text(d), short_path(u)))
             .unwrap_or_else(|| "#FUNCTION".to_string());
-        out.push(item(n, CompletionItemKind::FUNCTION, detail, rank, None));
+        out.push(item(name, CompletionItemKind::FUNCTION, detail, rank, None));
     }
 }
 
@@ -309,7 +204,6 @@ fn short_path(u: &lsp_types::Url) -> String {
     let p = u.path();
     p.rsplit('/').take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/")
 }
-
 fn item(
     label: &str,
     kind: CompletionItemKind,

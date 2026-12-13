@@ -153,10 +153,11 @@ fn main() {
     let idx = emuera_lsp::lang::index::SymbolIndex::build(&host, &root.join("ERB"), &|_, _| {});
     let stats = idx.stats();
     println!(
-        "[索引] {} 文件 / {} 条定义 / {} 个用户函数 · {} ms",
+        "[索引] {} 文件 / {} 条定义 / {} 个用户函数 / {} 个全局变量 · {} ms",
         stats.files,
         stats.definitions,
         stats.user_methods,
+        idx.global_names().count(),
         t.elapsed().as_millis()
     );
 }

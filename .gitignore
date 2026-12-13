@@ -2,3 +2,6 @@
 *.log
 .DS_Store
 zed-extension/target/
+vscode-extension/node_modules/
+vscode-extension/out/
+*.vsix
