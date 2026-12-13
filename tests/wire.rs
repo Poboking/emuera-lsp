@@ -355,6 +355,54 @@ fn code_lens_and_semantic_delta_answer_over_wire() {
 }
 
 #[test]
+fn workspace_symbol_streams_partial_results() {
+    let mut c = Client::spawn();
+    let root = temp_root("wsym");
+    // 让索引真的有东西：往磁盘写一个含 250 个前缀同名函数的文件
+    std::fs::create_dir_all(root.join("ERB")).expect("建 ERB");
+    let mut text = String::new();
+    for i in 0..250 {
+        text.push_str(&format!("@WSYM_FN_{i:03}\nRETURN\n"));
+    }
+    std::fs::write(root.join("ERB").join("many.ERB"), text.as_bytes()).expect("写文件");
+    c.initialize(Some(file_uri(&root, "x.ERB")));
+
+    // 等后台索引把这 250 个函数装进来（宽查询能查到即为就绪）
+    let mut ready = false;
+    for _ in 0..60 {
+        let r = c.request("workspace/symbol", json!({"query": "WSYM_FN"}));
+        if r["result"].as_array().map(|a| a.len()).unwrap_or(0) > 0 {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(ready, "索引未就绪");
+
+    // 带 partialResultToken：服务端分块 `$/progress`，最终响应留空
+    let id = 9001;
+    c.send(json!({
+        "jsonrpc": "2.0", "id": id, "method": "workspace/symbol",
+        "params": { "query": "WSYM_FN", "partialResultToken": "t1" }
+    }));
+    let mut chunks = 0usize;
+    let mut total = 0usize;
+    let resp = loop {
+        let m = c.read_msg();
+        if m.get("id").and_then(|v| v.as_i64()) == Some(id) {
+            break m;
+        }
+        if m.get("method").and_then(|v| v.as_str()) == Some("$/progress") {
+            chunks += 1;
+            total += m["params"]["value"]["items"].as_array().map(|a| a.len()).unwrap_or(0);
+        }
+    };
+    assert!(chunks >= 2, "应有 ≥2 块，实际 {chunks}");
+    assert_eq!(total, 250, "流式总条数");
+    assert_eq!(resp["result"].as_array().map(|a| a.len()), Some(0), "最终响应留空：{resp}");
+}
+
+#[test]
 fn incremental_change_replaces_diagnostics() {
     let mut c = Client::spawn();
     let root = temp_root("inc");

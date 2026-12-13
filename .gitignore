@@ -5,3 +5,5 @@ zed-extension/target/
 vscode-extension/node_modules/
 vscode-extension/out/
 *.vsix
+__pycache__/
+*.pyc

@@ -27,7 +27,8 @@ code --install-extension emuera-erb-0.1.0.vsix
 ```
 
 也可以用 F5 调试：在 VS Code 里打开 `vscode-extension/`，按 F5 起「Extension Development Host」，
-再打开一个含 `ERB/` 的目录。
+再打开一个含 `ERB/` 的目录。`.vscode/launch.json` 与 `tasks.json` 已随扩展附带（preLaunchTask 会先
+`npm run compile`）；`.vscodeignore` 保证打包时不带 `src/`、`node_modules/`、`out/**`。
 
 ## 配置项
 

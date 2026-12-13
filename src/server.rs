@@ -23,7 +23,7 @@ use lsp_types::{
     DocumentDiagnosticParams,
     DocumentDiagnosticReportKind, DocumentSymbolParams, DocumentSymbolResponse, FoldingRangeParams,
     FullDocumentDiagnosticReport, GotoDefinitionParams,
-    HoverParams, InitializeParams, InitializeResult, NumberOrString, Position, ProgressParams, ProgressParamsValue,
+    HoverParams, InitializeParams, InitializeResult, NumberOrString, Position, ProgressParams, ProgressParamsValue, SymbolInformation,
     PublishDiagnosticsParams,
     ReferenceParams, RenameParams, SelectionRange, SelectionRangeParams, SemanticTokensParams,
     SemanticTokensDelta, SemanticTokensDeltaParams, SemanticTokensFullDeltaResult,
@@ -554,9 +554,34 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
                 String::new(),
             );
             let analysis = FileAnalysis::default();
+            let partial = p.partial_result_params.partial_result_token.clone();
             let index = world.index.read().unwrap();
             let ctx = Ctx::new(&world.host, &index, &empty, &analysis);
-            to_value(nav::workspace_symbols(&ctx, &p.query))
+            // 客户端给了 `partialResultToken` ⇒ 分块流式回（每块 200 条，最多 2,000 条），
+            // 最终响应留空。这样宽查询（`M_KOJO_K1` 命中上万）不会被 200 条硬截断。
+            match partial {
+                Some(token) => {
+                    // 上限随查询长度放宽：VS Code 的符号选择器每个按键都会问一次，
+                    // 1 个字符就回 2,000 条要 ~460 ms（实测），会明显卡手。
+                    let cap = match p.query.trim().chars().count() {
+                        0 | 1 => 200,
+                        2 => 800,
+                        _ => 2000,
+                    };
+                    let all = nav::workspace_symbols_with_limit(&ctx, &p.query, cap);
+                    drop(index);
+                    for chunk in all.chunks(200) {
+                        let items = serde_json::to_value(chunk).unwrap_or(serde_json::Value::Null);
+                        let params = serde_json::json!({ "token": token, "value": { "items": items } });
+                        let _ = world.sender.send(Message::Notification(Notification {
+                            method: "$/progress".to_string(),
+                            params,
+                        }));
+                    }
+                    to_value(Vec::<SymbolInformation>::new())
+                }
+                None => to_value(nav::workspace_symbols(&ctx, &p.query)),
+            }
         }
         "textDocument/semanticTokens/full" => {
             let p: SemanticTokensParams = parse(params)?;

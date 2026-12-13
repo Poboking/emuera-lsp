@@ -101,8 +101,7 @@ fn target_range_for(ctx: &Ctx, uri: &Url, line: u32, start: usize, end: usize) -
     }
     // 跨文件：走 filecache（按 mtime 失效），避免一次「查引用」把几十个大文件全读一遍。
     let path = uri.to_file_path().ok()?;
-    let text = crate::filecache::read_text(&path)?;
-    let index = crate::text::LineIndex::new(&text);
+    let (text, index) = crate::filecache::read_text_and_index(&path)?;
     let line_text = index.line_text(&text, line)?;
     Some(crate::text::range_in_line(line_text, line, start, end))
 }
@@ -302,8 +301,16 @@ fn prototype(d: &crate::lang::lex::Definition) -> String {
 }
 
 pub fn workspace_symbols(ctx: &Ctx, query: &str) -> Vec<SymbolInformation> {
+    workspace_symbols_with_limit(ctx, query, 200)
+}
+
+/// 同 [`workspace_symbols`]，但让调用方定上限。
+///
+/// 用途：客户端支持 `partialResult` 时可以分块流式回（见 `server` 的 `workspace/symbol`），
+/// 这样「查 `M_KOJO_K1` 命中上万条」不会被 200 条硬截断。
+pub fn workspace_symbols_with_limit(ctx: &Ctx, query: &str, limit: usize) -> Vec<SymbolInformation> {
     let mut out = Vec::new();
-    for (uri, d) in ctx.index.search(query, 200) {
+    for (uri, d) in ctx.index.search(query, limit) {
         let Some(range) = target_range_for(ctx, &uri, d.decl_line, d.start, d.end) else { continue };
         out.push(SymbolInformation {
             name: d.name.clone(),

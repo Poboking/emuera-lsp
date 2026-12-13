@@ -102,10 +102,22 @@
 | 发布产物（GitHub Release） | [ ] | tag + 三平台二进制；等发版决定 |
 | Issue/PR 模板 | [ ] | 低优先 |
 
-## 下一轮计划（定时器 05:19）
+## 三轮打磨后的剩余项
 
-1. 大文件/内存/启动复测，把读数写回 docs（含有/无 code lens 的差异）。
-2. 工作区符号分页（`partialResult`），避免 12 万函数只回 200 条。
-3. `workspace/diagnostic`（工作区级 pull）评估：若能以「打开文件集合」为界，值得做。
-4. VS Code 扩展真机回归（`launch.json` / 打包产物），补 Zed ABI 说明。
-5. 核对 README/docs 里每个数字都来自本轮实测。
+已完成（三轮）：调用层级、权威调用点抽取、索引进度条、语义 delta、code lens、
+工作区符号流式分页、字节预算的文件缓存、pull 诊断、区间高亮、VS Code 扩展、三篇 docs。
+
+仍未做，附理由：
+
+| 项 | 为什么现在不做 |
+|---|---|
+| `completionItem/resolve` | 候选按前缀收窄到 ≤400 条，首包已经很小；没有真实体积痛点 |
+| `relatedInformation`（重复定义链到首次定义） | 消息里已带行号，客户端点击跳转的收益小于实现与协议面 |
+| `$/cancelRequest` | 请求同步处理、耗时多在 1–130 ms；真取消要工作线程 + 快照，成本大于收益 |
+| 按行增量诊断 | 需重建预处理状态机；52k 行文件全量 41 ms 已在 1 帧内 |
+| 字符串 interning（省几十 MB RSS） | 295 MB 对桌面 LSP 可接受，收益与改动面不成比例 |
+| `workspace/diagnostic` | 语义上要求「对没打开的文件也诊断」，与零诊断语料无差别 |
+| 格式化 | ERB 无权威口径 |
+| GitHub Release 产物 | 等发版决定（当前 CI 已在跑 release 构建并上传 artifact） |
+| Zed 扩展真机验证 | 本机无 Zed；ABI 假设已列在 `zed-extension/README.md` |
+| crates.io 发布 | 用户明确「先不发」；`cargo publish --dry-run` 通过 |

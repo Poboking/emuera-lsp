@@ -4,29 +4,37 @@
 
 ## 端到端（真项目根 + 真语料文件）
 
+**52,709 行 / 2.3 MB 的压力文件**（`M_KOJO_K58_1_日常系コマンド.ERB`）：
+
 ```text
-initialize: 186 ms · 能力 17 项 · 同步方式 2(incremental)
-didOpen → 诊断: 2–3 ms · 1205 行 · 诊断 0 条
-didChange → 诊断: 129–135 ms（含 120 ms 去抖）
-索引就绪：5089 文件 · 136100 条定义 · 125249 个用户函数
-textDocument/completion: 2–8 ms · 8 项（前缀过滤后）
-textDocument/diagnostic: 0 ms（pull 模型）
-textDocument/semanticTokens/full: 2–3 ms · 10330 token（第二次命中缓存）
-textDocument/documentSymbol: 1 ms · 16 项
-workspace/symbol: 56–84 ms · 200 项（上限 200）
+initialize: 425–508 ms · 能力 18 项 · 同步方式 2(incremental)
+索引就绪：3.2–3.5 s（自进程启动）· 5,089 文件 / 136,100 条定义 / 125,249 个用户函数 · RSS 295–299 MB
+didOpen → 诊断: 83–147 ms · 52,709 行 · 诊断 0 条
+didChange → 诊断: 182–270 ms（含 120 ms 去抖）
+textDocument/completion: 65–69 ms 首帧 → 4 ms 稳态 · 698 项
+textDocument/diagnostic: 1 ms（pull 模型）
+textDocument/semanticTokens/full: 133–189 ms / 643,750 token → 61–119 ms（缓存命中）
+textDocument/semanticTokens/range（100 行）: 1–3 ms / 1,555 token
+textDocument/semanticTokens/full/delta（未改动）: <1 ms / 空 edits
+textDocument/codeLens: 0–2 ms（按客户端开）
+textDocument/documentSymbol: 2 ms / 126 项
+workspace/symbol: 64–74 ms / 200 项（普通）· 460–704 ms / 2,000 项 / 10 块（流式）
 ```
+
+1,205 行的常规文件上：`didOpen` 诊断 2–3 ms、补全 2–8 ms、语义高亮 2–3 ms、文档符号 1 ms。
 
 ## 分层（`cargo run --release --example bench`）
 
 | 项目 | 读数 |
 |---|---|
-| 项目上下文装载（config + 217 份 ERH 宏表 + 2,056 条改名表 + 3,891 条 CSV 关键字 + ERD） | 120–174 ms（一次性） |
+| 项目上下文装载（config + 217 份 ERH 宏表 + 2,056 条改名表 + 3,891 条 CSV 关键字 + ERD） | 120–448 ms（一次性，随机器负载波动） |
 | 单文件分析（逻辑行 + 语句解析 + FORM 校验 + 符号 + 调用点） | 472 行文件 **0.2–0.3 ms**；52,709 行 / 2.3 MB 文件 **~41 ms** |
 | 其中分相（52k 行文件） | 逻辑行读取 7.5 ms · 语句解析 13.0 ms · 分词 9.6 ms · 改名 2.0 ms |
 | 语义高亮整篇编码（52k 行 → 44,673 token） | 28.6 ms（按需触发；服务端按「版本 + 项目代数 + 索引规模」缓存） |
 | 补全一次（行首，前缀过滤后） | **72 µs** |
 | 悬停一次 | 1–2 µs |
-| 全项目索引（5,089 文件 / 193 MB / 13.6 万条定义） | **2.2–5.5 s**（后台线程，启动时一次；随机器负载波动） |
+| 全项目索引（5,089 文件 / 193 MB / 13.6 万条定义） | **2.2–5.0 s**（后台线程，启动时一次；随机器负载波动） |
+| 进程常驻内存（索引 13.6 万条定义 + 12.5 万方法名后的 RSS） | **295–299 MB**（私有 290 MB 量级；函数名在「方法名表 / 定义表键 / 定义结构」三处各存一份，字符串 interning 能再省几十 MB，未做） |
 
 **最大文件压力测试（52,709 行 / 2.3 MB，`M_KOJO_K58_1_日常系コマンド.ERB`）**
 

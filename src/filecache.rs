@@ -15,11 +15,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
-const CAPACITY: usize = 96;
+/// 预算按**字节**而不是条数：早前按 96 条上限整表清空，在 200+ 文件的工作区里刚好造成
+/// 「刚放进去就被清」的抖动（实测 2,000 条跨文件 range 命中几乎每次都是 miss，占掉整个请求 90%）。
+const BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 struct Entry {
     mtime: Option<SystemTime>,
     text: Arc<str>,
+    /// 行索引一并缓存：`target_range_for` 每条命中都要用它把「行号 + 字节区间」换成 UTF-16 列。
+    /// 早前只缓存正文，跨文件查 2,000 条命中就要重建 2,000 次行索引（实测占掉整个请求的 90%）。
+    lines: Arc<crate::text::LineIndex>,
+    /// 单调递增的访问/写入序号，用来近似 LRU 淘汰最旧的一半。
+    stamp: u64,
 }
 
 fn cache() -> &'static Mutex<HashMap<PathBuf, Entry>> {
@@ -27,27 +34,60 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, Entry>> {
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn next_stamp() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(1);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+fn entry_bytes(e: &Entry) -> usize {
+    e.text.len() + e.lines.line_count() as usize * 4
+}
+
 /// 读一个文件的解码文本（带缓存）。文件不存在/读失败 ⇒ `None`。
 pub fn read_text(path: &Path) -> Option<Arc<str>> {
+    load(path).map(|e| e.0)
+}
+
+/// 文本 + 行索引一起给（跨文件 range 计算的快路径）。
+pub fn read_text_and_index(path: &Path) -> Option<(Arc<str>, Arc<crate::text::LineIndex>)> {
+    load(path)
+}
+
+fn load(path: &Path) -> Option<(Arc<str>, Arc<crate::text::LineIndex>)> {
     let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     {
         let map = cache().lock().ok()?;
         if let Some(e) = map.get(path) {
             if e.mtime == mtime {
-                return Some(e.text.clone());
+                return Some((e.text.clone(), e.lines.clone()));
             }
         }
     }
     let bytes = std::fs::read(path).ok()?;
     let text: Arc<str> = Arc::from(erbcc_lang::logical::decode_bytes(&bytes));
+    let lines: Arc<crate::text::LineIndex> = Arc::new(crate::text::LineIndex::new(&text));
     if let Ok(mut map) = cache().lock() {
-        if map.len() >= CAPACITY {
-            // 简单策略：满了整表清空。跨文件跳转是低频操作，清空的代价远小于维护 LRU 的复杂度。
-            map.clear();
+        map.insert(
+            path.to_path_buf(),
+            Entry { mtime, text: text.clone(), lines: lines.clone(), stamp: next_stamp() },
+        );
+        let mut total: usize = map.values().map(entry_bytes).sum();
+        if total > BUDGET_BYTES {
+            // 近似 LRU：按 stamp 排序，丢掉最旧的一半（不做精确 LRU，跨文件跳转是低频路径）。
+            let mut keys: Vec<(u64, PathBuf)> = map.iter().map(|(k, v)| (v.stamp, k.clone())).collect();
+            keys.sort_unstable();
+            for (_, k) in keys.into_iter().take(map.len() / 2) {
+                if let Some(old) = map.remove(&k) {
+                    total = total.saturating_sub(entry_bytes(&old));
+                }
+                if total <= BUDGET_BYTES / 2 {
+                    break;
+                }
+            }
         }
-        map.insert(path.to_path_buf(), Entry { mtime, text: text.clone() });
     }
-    Some(text)
+    Some((text, lines))
 }
 
 /// 清空缓存（配置/工作区切换时调用）。
