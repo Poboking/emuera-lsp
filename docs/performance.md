@@ -35,6 +35,8 @@ workspace/symbol: 56–84 ms · 200 项（上限 200）
 | `completion`（行首） | 118 ms（含一次全文件重算） | **4 ms / 698 条** |
 | `semanticTokens/full` | 189 ms / 643,750 token | 119 ms（缓存命中，剩克隆+序列化） |
 | `semanticTokens/range`（可见区 100 行） | 3 ms | **1–2 ms / 1,555 token** |
+| `semanticTokens/full/delta`（未改动） | — | **<1 ms / 空 edits**（省掉整篇 10 MB） |
+| `codeLens`（VS Code 客户端或显式开启） | — | 0–2 ms（引用计数取自索引） |
 
 > 空前缀时**不倾倒用户函数**：全项目 12 万 `@` 函数若一次回给客户端，实测补全从 0.07 s 涨到
 > 1.16 s、响应 12.6 万条。现在空前缀只给指令/族头/局部变量，输入一个字符才走 `BTreeSet::range`

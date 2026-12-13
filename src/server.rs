@@ -18,15 +18,18 @@ use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::{
     CallHierarchyIncomingCallsParams, CallHierarchyOutgoingCallsParams, CallHierarchyPrepareParams,
-    CallHierarchyServerCapability, CompletionParams, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
+    CodeLens, CodeLensParams, CompletionParams, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
     DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentHighlightParams,
     DocumentDiagnosticParams,
     DocumentDiagnosticReportKind, DocumentSymbolParams, DocumentSymbolResponse, FoldingRangeParams,
     FullDocumentDiagnosticReport, GotoDefinitionParams,
-    HoverParams, InitializeParams, InitializeResult, Position, PublishDiagnosticsParams,
+    HoverParams, InitializeParams, InitializeResult, NumberOrString, Position, ProgressParams, ProgressParamsValue,
+    PublishDiagnosticsParams,
     ReferenceParams, RenameParams, SelectionRange, SelectionRangeParams, SemanticTokensParams,
+    SemanticTokensDelta, SemanticTokensDeltaParams, SemanticTokensFullDeltaResult,
     SemanticTokensRangeParams, SemanticTokensResult, ServerCapabilities, ServerInfo, SignatureHelpParams,
-    TextDocumentPositionParams, Url, WorkspaceSymbolParams,
+    TextDocumentPositionParams, Url, WorkDoneProgress, WorkDoneProgressBegin, WorkDoneProgressEnd,
+    WorkDoneProgressReport, WorkspaceSymbolParams,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::RwLock;
@@ -57,6 +60,8 @@ struct TokenCache {
     version: i32,
     epoch: u64,
     index_sig: (usize, usize),
+    /// 给客户端回传的 `result_id`（delta 请求会带回来）
+    id: String,
     data: Arc<Vec<lsp_types::SemanticToken>>,
 }
 
@@ -76,6 +81,12 @@ struct World {
     shutdown: bool,
     /// 语义高亮缓存（按 URL 存一份最新版本）
     tokens: FxHashMap<Url, TokenCache>,
+    /// 客户端名（`InitializeParams.client_info.name`）：用来决定是否提供 VS Code 专属命令的 code lens
+    client_name: String,
+    /// 是否提供 code lens（VS Code 或客户端显式开）
+    code_lens: bool,
+    /// 索引进度令牌（`window/workDoneProgress/create` 之后用它发 `$/progress`）
+    progress_token: Option<String>,
 }
 
 /// 入口：跑 stdio 服务直到 `exit`。
@@ -91,8 +102,27 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     });
     let debounce = Duration::from_millis(settings_debounce(&init));
 
+    let client_name = init
+        .client_info
+        .as_ref()
+        .map(|c| c.name.clone())
+        .unwrap_or_default();
+    let code_lens_opt = init
+        .initialization_options
+        .as_ref()
+        .and_then(|o| o.get("codeLens"))
+        .and_then(|v| v.as_bool());
+    let code_lens = code_lens_opt.unwrap_or_else(|| client_name.contains("Visual Studio Code"));
+    // 客户端支持 `window/workDoneProgress` 才发进度条（否则只发日志，避免未知令牌被拒）。
+    let progress_ok = init
+        .capabilities
+        .window
+        .as_ref()
+        .and_then(|w| w.work_done_progress)
+        .unwrap_or(false);
+
     let result = InitializeResult {
-        capabilities: capabilities(),
+        capabilities: capabilities(code_lens),
         server_info: Some(ServerInfo {
             name: SERVER_NAME.to_string(),
             version: Some(SERVER_VERSION.to_string()),
@@ -117,6 +147,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         index_inflight: false,
         shutdown: false,
         tokens: FxHashMap::default(),
+        client_name,
+        code_lens,
+        progress_token: progress_ok.then(|| PROGRESS_TOKEN.to_string()),
     };
 
     if let Some(r) = &root {
@@ -124,11 +157,25 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             &world.sender,
             lsp_types::MessageType::INFO,
             &format!(
-                "{SERVER_NAME} {SERVER_VERSION} 启动 · {} · {}",
+                "{SERVER_NAME} {SERVER_VERSION} 启动 · {} · {} · 客户端 {}",
                 r.display(),
-                host.lexer_note()
+                host.lexer_note(),
+                if world.client_name.is_empty() { "未声明" } else { &world.client_name }
             ),
         );
+        if let Some(tok) = world.progress_token.clone() {
+            create_progress(&world.sender, &tok);
+            send_progress(
+                &world.sender,
+                &tok,
+                WorkDoneProgress::Begin(WorkDoneProgressBegin {
+                    title: "索引 ERB 项目".to_string(),
+                    cancellable: Some(false),
+                    message: Some("扫描文件…".to_string()),
+                    percentage: Some(0),
+                }),
+            );
+        }
         spawn_indexer(host.clone(), r.clone(), tx.clone(), world.sender.clone());
         world.index_inflight = true;
     } else {
@@ -160,7 +207,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
             }
             Some(Event::IndexProgress(done, total)) => {
-                if done == total || done % 512 == 0 {
+                // 进度条按 ~1% 或每 128 个文件刷新一次；日志只在结束时打一条（免得刷屏）。
+                if let Some(tok) = world.progress_token.clone() {
+                    let step = (total / 100).max(128);
+                    if done == total || done % step == 0 {
+                        let pct = ((done * 100) / total.max(1)) as u32;
+                        send_progress(
+                            &world.sender,
+                            &tok,
+                            WorkDoneProgress::Report(WorkDoneProgressReport {
+                                cancellable: Some(false),
+                                message: Some(format!("{done}/{total} 文件")),
+                                percentage: Some(pct),
+                            }),
+                        );
+                    }
+                } else if done == total || done % 1024 == 0 {
                     log_message(
                         &world.sender,
                         lsp_types::MessageType::INFO,
@@ -178,6 +240,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     world.dirty.insert(doc.uri.clone());
                 }
                 world.diag_due = Some(Instant::now());
+                if let Some(tok) = world.progress_token.clone() {
+                    send_progress(
+                        &world.sender,
+                        &tok,
+                        WorkDoneProgress::End(WorkDoneProgressEnd {
+                            message: Some(format!("{} 文件 · {} 条定义", stats.files, stats.definitions)),
+                        }),
+                    );
+                }
                 log_message(
                     &world.sender,
                     lsp_types::MessageType::INFO,
@@ -204,7 +275,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
-fn capabilities() -> ServerCapabilities {
+fn capabilities(code_lens: bool) -> ServerCapabilities {
     use lsp_types::*;
     ServerCapabilities {
         position_encoding: Some(PositionEncodingKind::UTF16),
@@ -241,7 +312,7 @@ fn capabilities() -> ServerCapabilities {
         semantic_tokens_provider: Some(
             SemanticTokensServerCapabilities::SemanticTokensOptions(SemanticTokensOptions {
                 legend: semantic::legend(),
-                full: Some(SemanticTokensFullOptions::Bool(true)),
+                full: Some(SemanticTokensFullOptions::Delta { delta: Some(true) }),
                 // 支持按区间拉取：大文件（52k 行 ≈ 64 万 token）滚动时不至于整篇传。
                 range: Some(true),
                 ..Default::default()
@@ -250,6 +321,8 @@ fn capabilities() -> ServerCapabilities {
         code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
         // 调用层级：ERB 有 12 万个函数，「谁在调我 / 我调了谁」是最常用的导航动作。
         call_hierarchy_provider: Some(CallHierarchyServerCapability::Simple(true)),
+        // code lens 依赖客户端认识 `editor.action.showReferences`，因此按客户端开（见 `World::code_lens`）。
+        code_lens_provider: code_lens.then(|| CodeLensOptions { resolve_provider: Some(false) }),
         // pull 诊断：VS Code 在服务端声明本能力后会用 `textDocument/diagnostic` 拉取，
         // 比 push 更贴合它的「按需刷新」模型（push 仍保留，老客户端照常可用）。
         diagnostic_provider: Some(DiagnosticServerCapabilities::Options(DiagnosticOptions {
@@ -307,6 +380,33 @@ fn spawn_lsp_reader(rx: Receiver<Message>, tx: Sender<Event>) {
             }
         })
         .expect("spawn lsp-reader");
+}
+
+/// 索引进度令牌（客户端侧只需唯一即可）。
+const PROGRESS_TOKEN: &str = "emuera-lsp/index";
+
+/// `window/workDoneProgress/create`：推荐先建令牌再用它发 `$/progress`。
+/// 回执会作为无主 `Response` 到主循环并被丢弃 —— 我们不等它。
+fn create_progress(sender: &Sender<Message>, token: &str) {
+    let req = Request {
+        id: RequestId::from(format!("{token}#create")),
+        method: "window/workDoneProgress/create".to_string(),
+        params: serde_json::json!({ "token": token }),
+    };
+    let _ = sender.send(Message::Request(req));
+}
+
+fn send_progress(sender: &Sender<Message>, token: &str, value: WorkDoneProgress) {
+    let params = ProgressParams {
+        token: NumberOrString::String(token.to_string()),
+        value: ProgressParamsValue::WorkDone(value),
+    };
+    if let Ok(p) = serde_json::to_value(params) {
+        let _ = sender.send(Message::Notification(Notification {
+            method: "$/progress".to_string(),
+            params: p,
+        }));
+    }
 }
 
 fn spawn_indexer(host: Arc<LangHost>, root: PathBuf, tx: Sender<Event>, sender: Sender<Message>) {
@@ -466,24 +566,74 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
             let index = world.index.read().unwrap();
             let stats = index.stats();
             let sig = (stats.files, stats.definitions);
+            let id = format!("{}:{}:{}:{}", doc.version, epoch, sig.0, sig.1);
             if let Some(e) = world.tokens.get(&uri) {
                 if e.version == doc.version && e.epoch == epoch && e.index_sig == sig {
                     let data = (*e.data).clone();
+                    let id = e.id.clone();
                     drop(index);
                     return to_value(SemanticTokensResult::Tokens(lsp_types::SemanticTokens {
-                        result_id: None,
+                        result_id: Some(id),
                         data,
                     }));
                 }
             }
             let ctx = Ctx::new(&world.host, &index, &doc, &analysis);
-            let tokens = semantic::full(&ctx);
+            let tokens = semantic::full_with_id(&ctx, id.clone());
             drop(index);
             world.tokens.insert(
                 uri,
-                TokenCache { version: doc.version, epoch, index_sig: sig, data: Arc::new(tokens.data.clone()) },
+                TokenCache {
+                    version: doc.version,
+                    epoch,
+                    index_sig: sig,
+                    id: id.clone(),
+                    data: Arc::new(tokens.data.clone()),
+                },
             );
             to_value(SemanticTokensResult::Tokens(tokens))
+        }
+        "textDocument/semanticTokens/full/delta" => {
+            let p: SemanticTokensDeltaParams = parse(params)?;
+            let uri = p.text_document.uri.clone();
+            let prev = p.previous_result_id.clone();
+            let (doc, analysis) = snapshot(world, &uri)?;
+            let epoch = crate::lang::host_epoch(&world.host);
+            let index = world.index.read().unwrap();
+            let stats = index.stats();
+            let sig = (stats.files, stats.definitions);
+
+            // 命中缓存且客户端手里的 result_id 就是它 ⇒ 整篇一模一样，回空 edits（省一个数量级带宽）。
+            if let Some(e) = world.tokens.get(&uri) {
+                if e.version == doc.version
+                    && e.epoch == epoch
+                    && e.index_sig == sig
+                    && e.id == prev
+                {
+                    let id = e.id.clone();
+                    drop(index);
+                    return to_value(SemanticTokensFullDeltaResult::TokensDelta(SemanticTokensDelta {
+                        result_id: Some(id),
+                        edits: Vec::new(),
+                    }));
+                }
+            }
+            // 否则回整篇（协议允许 delta 请求返回 full 结果），并刷新缓存。
+            let id = format!("{}:{}:{}:{}", doc.version, epoch, sig.0, sig.1);
+            let ctx = Ctx::new(&world.host, &index, &doc, &analysis);
+            let tokens = semantic::full_with_id(&ctx, id.clone());
+            drop(index);
+            world.tokens.insert(
+                uri,
+                TokenCache {
+                    version: doc.version,
+                    epoch,
+                    index_sig: sig,
+                    id,
+                    data: Arc::new(tokens.data.clone()),
+                },
+            );
+            to_value(SemanticTokensFullDeltaResult::Tokens(tokens))
         }
         "textDocument/diagnostic" => {
             let p: DocumentDiagnosticParams = parse(params)?;
@@ -499,6 +649,13 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
             with_ctx(world, &p.text_document.uri, |ctx| {
                 SemanticTokensResult::Tokens(semantic::range(ctx, p.range))
             })
+        }
+        "textDocument/codeLens" => {
+            let p: CodeLensParams = parse(params)?;
+            if !world.code_lens {
+                return to_value(Vec::<CodeLens>::new());
+            }
+            with_ctx(world, &p.text_document.uri, |ctx| nav::code_lenses(ctx))
         }
         "textDocument/prepareCallHierarchy" => {
             let p: CallHierarchyPrepareParams = parse(params)?;

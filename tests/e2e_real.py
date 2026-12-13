@@ -118,9 +118,11 @@ def main():
         ("textDocument/diagnostic", {"textDocument": {"uri": uri}}),
         ("textDocument/semanticTokens/full", {"textDocument": {"uri": uri}}),
         ("textDocument/semanticTokens/range", {"textDocument": {"uri": uri}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 100, "character": 0}}}),
+        ("textDocument/codeLens", {"textDocument": {"uri": uri}}),
         ("textDocument/hover", {"textDocument": {"uri": uri}, "position": {"line": mid, "character": 4}}),
         ("textDocument/semanticTokens/full", {"textDocument": {"uri": uri}}),
         ("textDocument/semanticTokens/range", {"textDocument": {"uri": uri}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 100, "character": 0}}}),
+        ("textDocument/codeLens", {"textDocument": {"uri": uri}}),
         ("textDocument/documentSymbol", {"textDocument": {"uri": uri}}),
         ("workspace/symbol", {"query": "M_KOJO"}),
     ]:

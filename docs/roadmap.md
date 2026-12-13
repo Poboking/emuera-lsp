@@ -57,7 +57,7 @@
 |---|---|---|
 | 悬停 / 签名帮助 | [x] | 内建元数、用户原型形参、CSV/ERD 关键字下标 |
 | 语义高亮 full + range | [x] | 缓存 + 区间（大文件滚动 2 ms） |
-| 语义高亮 delta | [ ] | 下轮：整篇 64 万 token 时 delta 能省一个数量级带宽 |
+| 语义高亮 delta | [~] | 本次：ull 带 esult_id，未改动时 delta 回空 dits（52k 行文件省掉整篇 10 MB 传输）；改动后回整篇（协议允许） |
 | code lens（引用计数） | [ ] | 下轮：`editor.action.showReferences` 兼容 VS Code；其他客户端降级为无 lens |
 | inlay hints（形参名） | [-] | ERB 实参普遍是位置值，形参名提示噪声大于收益 |
 | document link（`#INCLUDE` 跳文件） | [ ] | 下轮：ERB 的 `#INCLUDE` 目前完全没被利用 |
@@ -102,11 +102,10 @@
 | 发布产物（GitHub Release） | [ ] | tag + 三平台二进制；等发版决定 |
 | Issue/PR 模板 | [ ] | 低优先 |
 
-## 下一轮计划（定时器 03:19）
+## 下一轮计划（定时器 05:19）
 
-1. `$/progress` 索引进度 + `$/cancelRequest` 丢弃过期结果。
-2. `completionItem/resolve` + `semanticTokens` delta。
-3. code lens（引用计数，VS Code 用 `editor.action.showReferences`）。
-4. `#INCLUDE` 的 documentLink。
-5. 重复标签告警的 `relatedInformation`。
-6. 内存/启动复测，更新 docs 数字。
+1. 大文件/内存/启动复测，把读数写回 docs（含有/无 code lens 的差异）。
+2. 工作区符号分页（`partialResult`），避免 12 万函数只回 200 条。
+3. `workspace/diagnostic`（工作区级 pull）评估：若能以「打开文件集合」为界，值得做。
+4. VS Code 扩展真机回归（`launch.json` / 打包产物），补 Zed ABI 说明。
+5. 核对 README/docs 里每个数字都来自本轮实测。

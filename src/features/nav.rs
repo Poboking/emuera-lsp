@@ -4,7 +4,7 @@
 //! 走 [`crate::lang::lex::FileAnalysis`]。位置一律经 [`crate::text`] 换算成 UTF-16。
 
 use lsp_types::{
-    CallHierarchyIncomingCall, CallHierarchyItem, CallHierarchyOutgoingCall, DocumentHighlight,
+    CallHierarchyIncomingCall, CallHierarchyItem, CallHierarchyOutgoingCall, CodeLens, DocumentHighlight,
     DocumentHighlightKind, DocumentSymbol, FoldingRange, FoldingRangeKind,
     GotoDefinitionResponse, Location, LocationLink, Position, PrepareRenameResponse, Range,
     SelectionRange, SymbolInformation, SymbolKind, TextEdit, Url, WorkspaceEdit,
@@ -486,7 +486,6 @@ fn item_of(
     ctx: &Ctx,
     uri: &Url,
     def: &crate::lang::lex::Definition,
-    container: Option<String>,
 ) -> Option<CallHierarchyItem> {
     let range = target_range_for(ctx, uri, def.decl_line, def.start, def.end)?;
     Some(CallHierarchyItem {
@@ -508,15 +507,15 @@ pub fn prepare_call_hierarchy(ctx: &Ctx, pos: Position) -> Option<Vec<CallHierar
     if let Some(d) = ctx.analysis.defs.iter().find(|d| {
         d.kind == DefKind::Function && d.name.eq_ignore_ascii_case(&up)
     }) {
-        return item_of(ctx, &ctx.doc.uri, d, None).map(|i| vec![i]);
+        return item_of(ctx, &ctx.doc.uri, d).map(|i| vec![i]);
     }
     // 2) 项目索引
     if let Some((uri, d)) = ctx.index.definitions(&up).first() {
-        return item_of(ctx, uri, d, None).map(|i| vec![i]);
+        return item_of(ctx, uri, d).map(|i| vec![i]);
     }
     // 3) 光标在函数体内但词不是函数名 ⇒ 退化成「所在函数」
     let d = enclosing_function(&ctx.analysis.defs, pos.line)?;
-    item_of(ctx, &ctx.doc.uri, d, None).map(|i| vec![i])
+    item_of(ctx, &ctx.doc.uri, d).map(|i| vec![i])
 }
 
 /// `callHierarchy/incomingCalls`：谁在调用它。调用者的「所在函数」从索引里的定义行推断。
@@ -533,7 +532,7 @@ pub fn incoming_calls(ctx: &Ctx, item: &CallHierarchyItem) -> Vec<CallHierarchyI
         .collect();
     for call in cur_calls {
         let Some(caller) = enclosing_function(&ctx.analysis.defs, call.line).cloned() else { continue };
-        let Some(from) = item_of(ctx, &cur_uri, &caller, None) else { continue };
+        let Some(from) = item_of(ctx, &cur_uri, &caller) else { continue };
         let Some(range) = target_range_for(ctx, &cur_uri, call.line, call.start, call.end) else { continue };
         match out.iter_mut().find(|c| c.from.name == from.name && c.from.uri == from.uri) {
             Some(existing) => existing.from_ranges.push(range),
@@ -546,7 +545,7 @@ pub fn incoming_calls(ctx: &Ctx, item: &CallHierarchyItem) -> Vec<CallHierarchyI
             .file(&uri)
             .and_then(|f| enclosing_function(&f.defs, call.line).cloned());
         let Some(caller) = caller else { continue };
-        let Some(from) = item_of(ctx, &uri, &caller, None) else { continue };
+        let Some(from) = item_of(ctx, &uri, &caller) else { continue };
         let Some(range) = target_range_for(ctx, &uri, call.line, call.start, call.end) else { continue };
         match out.iter_mut().find(|c| c.from.name == from.name && c.from.uri == from.uri) {
             Some(existing) => existing.from_ranges.push(range),
@@ -601,7 +600,7 @@ pub fn outgoing_calls(ctx: &Ctx, item: &CallHierarchyItem) -> Vec<CallHierarchyO
         else {
             continue;
         };
-        let Some(to) = item_of(ctx, &uri, &target, None) else { continue };
+        let Some(to) = item_of(ctx, &uri, &target) else { continue };
         let Some(range) = ctx.doc.line(call.line).map(|l| {
             crate::text::range_in_line(l, call.line, call.start, call.end)
         }) else {
@@ -613,5 +612,67 @@ pub fn outgoing_calls(ctx: &Ctx, item: &CallHierarchyItem) -> Vec<CallHierarchyO
         }
     }
     out.sort_by(|a, b| a.to.name.cmp(&b.to.name));
+    out
+}
+// ---------------------------------------------------------------------------
+// code lens（引用计数）
+// ---------------------------------------------------------------------------
+
+/// 每个 `@` 函数上方一个「N 处引用」透镜。
+///
+/// 为什么带具体 `command`：LSP 的 code lens 必须能执行。这里用 VS Code 内置的
+/// `editor.action.showReferences`（参数 = [uri, 位置, 位置数组]），点一下直接开引用面板；
+/// 其它客户端的命令不匹配时最多是「点了没反应」，不影响编辑。
+/// 因此由服务端按客户端名决定是否提供（见 `server::World::code_lens_enabled`）。
+pub fn code_lenses(ctx: &Ctx) -> Vec<CodeLens> {
+    let mut out = Vec::new();
+    for d in ctx.analysis.defs.iter().filter(|d| d.kind == DefKind::Function) {
+        let up = d.name.to_ascii_uppercase();
+        let refs: Vec<Location> = ctx
+            .index
+            .references(&up)
+            .into_iter()
+            .filter_map(|(uri, c)| target_range_for(ctx, &uri, c.line, c.start, c.end).map(|range| Location { uri, range }))
+            .collect();
+        // 当前文档里的调用点也要算（索引只在 didSave 并入）
+        let local: Vec<Location> = ctx
+            .analysis
+            .calls
+            .iter()
+            .filter(|c| c.name.eq_ignore_ascii_case(&d.name))
+            .filter_map(|c| {
+                ctx.doc
+                    .line(c.line)
+                    .map(|l| Location { uri: ctx.doc.uri.clone(), range: crate::text::range_in_line(l, c.line, c.start, c.end) })
+            })
+            .collect();
+        let mut all = refs;
+        for l in local {
+            if !all.iter().any(|x| x.uri == l.uri && x.range == l.range) {
+                all.push(l);
+            }
+        }
+        let Some(line_text) = ctx.doc.line(d.decl_line) else { continue };
+        let range = crate::text::range_in_line(line_text, d.decl_line, d.start, d.end);
+        let (title, cmd) = if all.is_empty() {
+            ("0 处引用".to_string(), None)
+        } else {
+            (
+                format!("{} 处引用", all.len()),
+                Some(lsp_types::Command {
+                    title: format!("{} 处引用", all.len()),
+                    command: "editor.action.showReferences".to_string(),
+                    arguments: Some(vec![
+                        serde_json::json!(ctx.doc.uri.as_str()),
+                        serde_json::json!({ "line": range.start.line, "character": range.start.character }),
+                        serde_json::to_value(&all).unwrap_or(serde_json::Value::Null),
+                    ]),
+                }),
+            )
+        };
+        let _ = cmd;
+        out.push(CodeLens { range, command: cmd, data: None });
+        let _ = title;
+    }
     out
 }

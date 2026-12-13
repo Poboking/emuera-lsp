@@ -79,6 +79,18 @@ impl Client {
         }
     }
 
+    /// 带 `initializationOptions` 的初始化（比如开 code lens）。
+    fn initialize_with(&mut self, root: Option<String>, options: Value) -> Value {
+        let mut params = match root {
+            Some(r) => json!({ "processId": null, "capabilities": {}, "rootUri": r }),
+            None => json!({ "processId": null, "capabilities": {} }),
+        };
+        params["initializationOptions"] = options;
+        let resp = self.request("initialize", params);
+        self.notify("initialized", json!({}));
+        resp
+    }
+
     fn initialize(&mut self, root: Option<String>) -> Value {
         let params = match root {
             Some(r) => json!({
@@ -301,6 +313,45 @@ fn call_hierarchy_walks_both_directions() {
     let outs = outg["result"].as_array().cloned().unwrap_or_default();
     assert_eq!(outs.len(), 1, "{outg}");
     assert_eq!(outs[0]["to"]["name"], "CALLEE");
+}
+
+#[test]
+fn code_lens_and_semantic_delta_answer_over_wire() {
+    let mut c = Client::spawn();
+    let root_dir = std::path::PathBuf::from(".");
+    c.initialize_with(
+        Some(file_uri(&root_dir, "x.ERB")),
+        json!({ "codeLens": true, "debounceMs": 20 }),
+    );
+    let uri = file_uri(&root_dir, "lens.ERB");
+    let text = "@CALLEE\nRETURN 1\n@CALLER\nCALL CALLEE\nRETURN\n";
+    c.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "erb", "version": 1, "text": text}}),
+    );
+    let _ = c.wait_for(|m| {
+        m.get("method").and_then(|x| x.as_str()) == Some("textDocument/publishDiagnostics")
+    });
+
+    // code lens：`CALLER` 里有一处对 CALLEE 的调用 ⇒ CALLEE 上应有「1 处引用」
+    let lens = c.request("textDocument/codeLens", json!({"textDocument": {"uri": uri}}));
+    let arr = lens["result"].as_array().cloned().unwrap_or_default();
+    assert_eq!(arr.len(), 2, "{lens}");
+    let titles: Vec<String> = arr
+        .iter()
+        .filter_map(|l| l["command"]["title"].as_str().map(|s| s.to_string()))
+        .collect();
+    assert!(titles.iter().any(|t| t == "1 处引用"), "{titles:?}");
+
+    // 语义高亮 delta：拿 result_id 再问一次 ⇒ 未改动应回空 edits
+    let full = c.request("textDocument/semanticTokens/full", json!({"textDocument": {"uri": uri}}));
+    let rid = full["result"]["resultId"].as_str().unwrap_or_default().to_string();
+    assert!(!rid.is_empty(), "{full}");
+    let delta = c.request(
+        "textDocument/semanticTokens/full/delta",
+        json!({"textDocument": {"uri": uri}, "previousResultId": rid}),
+    );
+    assert_eq!(delta["result"]["edits"].as_array().map(|a| a.len()), Some(0), "{delta}");
 }
 
 #[test]

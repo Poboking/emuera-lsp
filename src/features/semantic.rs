@@ -60,6 +60,11 @@ pub fn full(ctx: &Ctx) -> SemanticTokens {
     SemanticTokens { result_id: None, data: encode(ctx, 0, ctx.doc.line_count()) }
 }
 
+/// 带 `result_id` 的全文结果：客户端拿着它就能请求 delta，未改动时服务端只回空 edits。
+pub fn full_with_id(ctx: &Ctx, result_id: String) -> SemanticTokens {
+    SemanticTokens { result_id: Some(result_id), data: encode(ctx, 0, ctx.doc.line_count()) }
+}
+
 /// 区间版本（`textDocument/semanticTokens/range`）：只编码请求覆盖的行。
 ///
 /// 为什么需要：52k 行 / 2.3 MB 的文件整篇 64 万 token（响应体约 10 MB），滚动时客户端更愿意按
