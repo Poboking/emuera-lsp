@@ -50,10 +50,9 @@ impl AnalysisCache {
                 return e.analysis.clone();
             }
         }
-        let analysis = Arc::new(lex::analyze_with_vars(
+        let analysis = Arc::new(lex::analyze(
             host,
             index.user_methods(),
-            index.user_vars(),
             &doc.uri.path(),
             &doc.text,
         ));
@@ -122,9 +121,13 @@ mod tests {
             "erb".into(),
             "MYFUNC 1\n".to_string(),
         );
-        let mut methods = BTreeSet::new();
-        methods.insert("MYFUNC".to_string());
-        let other = crate::lang::lex::analyze(&host, &methods, "b.erb", "@MYFUNC\nRETURN\n");
+        // 方法表只由 `#FUNCTION*` 声明构成：普通 `@标签` 不再进表（上游 3fcd36e00）。
+        let other = crate::lang::lex::analyze(
+            &host,
+            &BTreeSet::new(),
+            "b.erb",
+            "#FUNCTION MYFUNC\n@MYFUNC\nRETURN\n",
+        );
         index.upsert(Url::parse("file:///b.erb").unwrap(), &other);
 
         let mut cache = AnalysisCache::default();
@@ -132,7 +135,12 @@ mod tests {
         assert!(a1.diags.is_empty(), "{:?}", a1.diags);
 
         // b.erb 改名：方法表个数不变，内容变了
-        let renamed = crate::lang::lex::analyze(&host, &methods, "b.erb", "@OTHERQ\nRETURN\n");
+        let renamed = crate::lang::lex::analyze(
+            &host,
+            &BTreeSet::new(),
+            "b.erb",
+            "#FUNCTION OTHERQ\n@OTHERQ\nRETURN\n",
+        );
         index.upsert(Url::parse("file:///b.erb").unwrap(), &renamed);
         let a2 = cache.get_or_analyze(&host, &index, &doc);
         assert!(!a2.diags.is_empty(), "改名后 MYFUNC 不再是方法，必须重算并报错");

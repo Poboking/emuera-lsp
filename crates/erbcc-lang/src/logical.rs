@@ -17,6 +17,17 @@ pub struct LogicalLine {
     pub filename: String,
     pub line_no: i32,
     pub content: String,
+    /// 物理行跨度 `(首行, 末行)`，**0 基**，与 [`Self::line_no`] 同尺。
+    ///
+    /// [`Self::line_no`] 在 `{}` 行连续块上是**末行**（`}` 那行）—— `EraStreamReader.cs:30`
+    /// （`LineNo => curNo`）+ `:80`（`ReadLine` 里 `curNo = nextNo`）+ `:132-184`（块累积期间
+    /// 每读一行都推进 `curNo`）⇒ 逻辑行号落 `}` 行是**原版语义，必须保留**。
+    /// 本字段只是**附带**块的物理范围，供位置层消费（LSP 的 LineMap、`stmt-dump --phys-spans`）：
+    /// 非块行 = `(line_no, line_no)`；块行 = `{` 行 ..= `}` 行。
+    ///
+    /// 读取器在块入口就地记下首行（`self.cur_no` 此刻就是 `{` 行），块循环结束后
+    /// `self.cur_no` 就是 `}` 行 ⇒ 不需要事后「向前找 `{` + 拼接 + 后缀校验」反算。
+    pub phys_span: (i32, i32),
 }
 
 /// 文件字节 → 物理行 —— `LogicalLineReader.readAllLines`（`LogicalLineReader.kt:312-337`）。
@@ -374,6 +385,8 @@ impl LogicalLineReader {
                 continue;
             }
             let mut first = text[ws..].chars().next().unwrap();
+            // 物理行跨度：非块行 = 本行；`{}` 块由下面块分支把末行补上。
+            let mut phys_span = (self.cur_no, self.cur_no);
 
             // `{}` 行连续块 —— 只在 !disabled 时生效（`LogicalLineReader.kt:218-253`）。
             if !self.pp.disabled {
@@ -428,6 +441,8 @@ impl LogicalLineReader {
                         // spec: EraStreamReader.cs:179 —— ReplaceContinuationBR 去掉 '"'（"\" \"" ⇒ 空格）
                         sb.push_str(&self.config.replace_continuation_br.replace('"', ""));
                     }
+                    // 块读完：`self.cur_no` = `}` 所在物理行（与 `line_no` 同源，步进靠 `read_line`）。
+                    phys_span.1 = self.cur_no;
                     text = sb;
                     ws = self.skip_ws_fast(&text);
                     // 块内全空白：原版照样把 EOS 流交回，ParseLine 的 EOS 分支 return null
@@ -469,6 +484,7 @@ impl LogicalLineReader {
                 filename: self.filename.clone(),
                 line_no: self.cur_no,
                 content: text[ws..].to_string(),
+                phys_span,
             }));
         }
     }
@@ -733,6 +749,27 @@ mod tests {
         let l = r.read_logical_line().unwrap().unwrap();
         assert_eq!(l.kind, LineKind::Code);
         assert_eq!(l.content, "A ", "续行分隔符 = 去掉引号后的一个空格（尾随空格保留，与 Kotlin 同形）");
+    }
+
+    /// `{}` 块：`line_no` 仍是 `}` 行（原版语义），`phys_span` 附带整块物理范围。
+    /// 语料极端例 = `ステータス表示関連/CN_GRAPHIC/Main.ERH:301`（274 内层行 / 单行 1 B）。
+    #[test]
+    fn brace_block_phys_span_covers_whole_block() {
+        let lines = vec![
+            "{".to_string(),
+            "A".to_string(),
+            "B".to_string(),
+            "}".to_string(),
+            "C = 1".to_string(),
+        ];
+        let mut r = LogicalLineReader::new(lines, "t.erb");
+        let first = r.read_logical_line().unwrap().unwrap();
+        assert_eq!(first.content, "A B ", "块内各行按续行规则拼接");
+        assert_eq!(first.line_no, 3, "逻辑行号 = '}}' 那一行（0 基）");
+        assert_eq!(first.phys_span, (0, 3), "物理跨度 = '{{' 行 ..= '}}' 行");
+        let second = r.read_logical_line().unwrap().unwrap();
+        assert_eq!(second.line_no, 4);
+        assert_eq!(second.phys_span, (4, 4), "非块行首末行相等");
     }
 
     #[test]

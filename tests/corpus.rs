@@ -10,12 +10,11 @@
 //! 语料闸是环境变量门控的（`ERATW_GAMEDIR` 指向游戏根）。没设变量时本测试**直接返回**，
 //! 因此它不会在无业料的机器上假绿 —— README 里写明了要跑它就得显式给变量并看输出行。
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use emuera_lsp::lang::index::{collect_sources, SymbolIndex};
-use emuera_lsp::lang::lex::analyze_with_vars;
+use emuera_lsp::lang::lex::analyze;
 use emuera_lsp::lang::LangHost;
 
 fn game_root() -> Option<PathBuf> {
@@ -62,7 +61,7 @@ fn corpus_sample_has_zero_diagnostics() {
     for p in sample(&files, 300) {
         let bytes = std::fs::read(p).expect("读语料文件");
         let text = erbcc_lang::logical::decode_bytes(&bytes);
-        let a = analyze_with_vars(&f.host, methods, f.index.user_vars(), &p.to_string_lossy(), &text);
+        let a = analyze(&f.host, methods, &p.to_string_lossy(), &text);
         if !a.diags.is_empty() {
             let first = &a.diags[0];
             bad.push(format!(
@@ -97,7 +96,7 @@ fn corpus_position_model_never_degrades() {
     for p in &files {
         let Ok(bytes) = std::fs::read(p) else { continue };
         let text = erbcc_lang::logical::decode_bytes(&bytes);
-        let a = analyze_with_vars(&f.host, methods, f.index.user_vars(), &p.to_string_lossy(), &text);
+        let a = analyze(&f.host, methods, &p.to_string_lossy(), &text);
         unmapped += a.unmapped_lines;
         defs += a.defs.len();
         calls += a.calls.len();

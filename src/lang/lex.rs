@@ -109,8 +109,10 @@ pub struct FileAnalysis {
     pub diags: Vec<Diagnostic>,
     pub defs: Vec<Definition>,
     pub calls: Vec<CallSite>,
-    /// 文件里的 `` 函数名（大写），给索引做快速合并。
-    pub function_names: Vec<String>,
+    /// 本文件声明的**用户方法名**（大写）：`#FUNCTION NAME(...)` 的 NAME，以及写在
+    /// `@FOO(args)` 体内的**无名** `#FUNCTION`（Emuera 用它把当前函数声明成方法）。
+    /// 这是语句解析器 `with_user_methods` 的唯一合法来源。
+    pub method_protos: std::collections::BTreeSet<String>,
     /// `LineMap` 降级为单行映射的逻辑行数。corpus 闸断言为 0（防位置模型悄悄失效）。
     pub unmapped_lines: usize,
 }
@@ -331,26 +333,14 @@ fn rebuild_block(physical: &[String], line_no: u32, content: &str, joiner: &str)
 // 分析主循环
 // ---------------------------------------------------------------------------
 
-/// 分析一个文件（不知道用户变量名时的入口：单测与无项目场景）。
+/// 分析一个文件。`path_label` 只用于诊断文案（`LogicalLine` 的 filename）。
+///
+/// `user_methods` 必须是**只由 `#FUNCTION*` 声明产生的名字集合**（见 `SymbolIndex::upsert`）。
+/// 注入普通 `@标签` 或变量名会让语句解析器把赋值行抢成方法调用（上游 `3fcd36e00` 已把方法分支
+/// 改成「赋值两段式判不出来才算方法」，这里再收窄一次，双保险）。
 pub fn analyze(
     host: &LangHost,
     user_methods: &BTreeSet<String>,
-    path_label: &str,
-    text_src: &str,
-) -> FileAnalysis {
-    analyze_with_vars(host, user_methods, &BTreeSet::new(), path_label, text_src)
-}
-
-/// 分析一个文件。`path_label` 只用于诊断文案（`LogicalLine` 的 filename）。
-///
-/// `user_vars` = 项目里声明过的变量名（`#DIM`/`#DIMS`）。语句解析器的接口只有
-/// `with_user_methods`（没有变量表），所以 `NAME:索引 = 值` 这类**合法赋值**在变量名不为人知时
-/// 会被它当成「指令 + 非法字符」。这里用 `user_vars` 精确地消掉那一类伪报（见
-/// [`is_variable_assignment_artifact`]），不做正则式兜底。
-pub fn analyze_with_vars(
-    host: &LangHost,
-    user_methods: &BTreeSet<String>,
-    user_vars: &BTreeSet<String>,
     path_label: &str,
     text_src: &str,
 ) -> FileAnalysis {
@@ -374,6 +364,8 @@ pub fn analyze_with_vars(
     let mut in_function = false;
     // 本文件内已声明过的 `` 名（大写）→ 首次出现的物理行，用于「同文件重复定义」告警。
     let mut seen_labels: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    // 当前所在的 `@` 函数名（无名 `#FUNCTION` 要靠它确定声明的是谁）。
+    let mut current_fn: Option<String> = None;
     // 下一条逻辑行可能开始的物理行：读取器的 `line_no` 在合并块上指向右花括号行，
     // 在 EOF 类错误上还会越界，所以错误定位需要这个独立锚点。
     let mut next_phys = 0u32;
@@ -398,13 +390,7 @@ pub fn analyze_with_vars(
                 // 一条逻辑行只解析一次：诊断、FORM 校验、调用点都吃同一个 `StmtRecord`。
                 let parsed = parser.parse_logical_line(&renamed, line.kind, line.line_no);
                 match &parsed {
-                    Err(e) => {
-                        // 语句解析器不认用户变量 ⇒ `NAME:0 = 1` / `Color=…` 会被判「指令 + 非法字符」。
-                        // 只有在「首个标识符确实是本项目声明过的变量」且「形状是赋值」时才消掉。
-                        if !is_variable_assignment_artifact(e, &line.content, user_vars) {
-                            out.diags.push(stmt_error_diag(e, &renamed, &spans, &map, &physical));
-                        }
-                    }
+                    Err(e) => out.diags.push(stmt_error_diag(e, &renamed, &spans, &map, &physical)),
                     Ok(rec) => {
                         if let Some(d) =
                             form_string_diag(&lexer, rec, &renamed, &spans, &map, &physical)
@@ -415,7 +401,15 @@ pub fn analyze_with_vars(
                 }
 
                 // 符号
-                collect_defs(&line.content, line.kind, &map, &physical, in_function, &mut out);
+                collect_defs(
+                    &line.content,
+                    line.kind,
+                    &map,
+                    &physical,
+                    in_function,
+                    current_fn.as_deref(),
+                    &mut out,
+                );
 
                 // 同文件重复 `` 定义（跨文件重名需要装载器口径，文件级判不了）
                 if line.kind == LineKind::FunctionLabel {
@@ -445,6 +439,7 @@ pub fn analyze_with_vars(
 
                 if line.kind == LineKind::FunctionLabel {
                     in_function = true;
+                    current_fn = label_name(&line.content);
                 }
                 next_phys = line_no + 1;
             }
@@ -456,12 +451,6 @@ pub fn analyze_with_vars(
         }
     }
 
-    out.function_names = out
-        .defs
-        .iter()
-        .filter(|d| d.kind == DefKind::Function)
-        .map(|d| d.name.to_ascii_uppercase())
-        .collect();
     out
 }
 
@@ -490,38 +479,6 @@ fn stmt_error_diag(
         code: "erb-syntax",
         message: e.message.clone(),
     }
-}
-
-/// `NAME:索引 = 值` / `NAME = 值` 被误判成「指令 + 非法字符」的伪报判定。
-///
-/// 为什么必须消：`StmtParser` 的公开面只有 `with_user_methods`，拿不到用户变量表；而
-/// `#DIM SAVEDATA ADD_TEMPTOUCH_RESET` 这类变量在**任何**语句位赋值都是合法 ERB。
-/// 判据四条全中才消（语料实测：旧实现在真机上就会报这两条，属于已存在的误报）：
-/// 1. 错误是「指令后跟随非法字符」族；
-/// 2. 行的首个标识符在本项目声明过（`#DIM`/`#DIMS`）；
-/// 3. 标识符后面紧跟 `:` 或 `=`（赋值形状）；
-/// 4. 整行存在顶层 `=`。
-fn is_variable_assignment_artifact(
-    e: &erbcc_lang::stmt::StmtError,
-    content: &str,
-    user_vars: &BTreeSet<String>,
-) -> bool {
-    if !e.message.contains("指令后跟随非法字符") {
-        return false;
-    }
-    let head_end = content.find(|c: char| is_identifier_terminator(c)).unwrap_or(content.len());
-    if head_end == 0 {
-        return false;
-    }
-    let name = &content[..head_end];
-    let Some(next) = content[head_end..].chars().next() else { return false };
-    if next != ':' && next != '=' {
-        return false;
-    }
-    if split_at_top_level_eq(content).is_none() {
-        return false;
-    }
-    user_vars.contains(&name.to_ascii_uppercase())
 }
 
 fn line_utf16_len(physical: &[String], line: u32) -> u32 {
@@ -655,6 +612,7 @@ fn collect_defs(
     map: &LineMap,
     physical: &[String],
     in_function: bool,
+    current_fn: Option<&str>,
     out: &mut FileAnalysis,
 ) {
     let trimmed = raw.trim_start();
@@ -695,7 +653,7 @@ fn collect_defs(
                 params,
             );
         }
-        LineKind::Sharp => collect_sharp(raw, lead, map, physical, in_function, out),
+        LineKind::Sharp => collect_sharp(raw, lead, map, physical, in_function, current_fn, out),
         LineKind::Code => {}
     }
 }
@@ -738,6 +696,7 @@ fn collect_sharp(
     map: &LineMap,
     physical: &[String],
     in_function: bool,
+    current_fn: Option<&str>,
     out: &mut FileAnalysis,
 ) {
     let body = &raw[lead..];
@@ -748,12 +707,18 @@ fn collect_sharp(
     let rest_lead = lead + word_len + (rest_raw.len() - rest.len());
 
     match directive.as_str() {
-        "#FUNCTION" | "#FUNCTIONS" | "#FUNCTION_" => {
+        "#FUNCTION" | "#FUNCTIONS" | "#FUNCTIONF" => {
             let name_len = rest.find(|c: char| is_identifier_terminator(c)).unwrap_or(rest.len());
             let name = &rest[..name_len];
             if name.is_empty() {
+                // 无名形式：`@FOO(args)` 体内写一行 `#FUNCTION`，声明的是**当前函数**。
+                // 语料里 5,174 处全是这种写法（`#FUNCTION NAME` 的命名形式罕见）。
+                if let Some(f) = current_fn {
+                    out.method_protos.insert(f.to_ascii_uppercase());
+                }
                 return;
             }
+            out.method_protos.insert(name.to_ascii_uppercase());
             let params = parse_param_list(&rest[name_len..]);
             let argc = params.len() as i32;
             push_def(

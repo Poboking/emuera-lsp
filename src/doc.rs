@@ -228,6 +228,8 @@ mod tests {
         assert_eq!(d.text, "b");
     }
 
+    /// 见 `SymbolIndex` 同门控说明：`file:///c%3A/…` 与 `file:///C:/…` 只在 Windows 上是同一文件。
+    #[cfg(windows)]
     #[test]
     fn doc_store_keys_are_normalized() {
         let mut s = DocStore::default();
@@ -237,14 +239,22 @@ mod tests {
             "erb".into(),
             "x".into(),
         ));
-        assert!(
-            s.get(&Url::parse("file:///C:/x/a.erb").unwrap()).is_some(),
-            "两种拼写必须命中同一文档"
-        );
         assert_eq!(s.len(), 1);
-        assert_eq!(
-            s.get(&Url::parse("file:///C:/x/a.erb").unwrap()).unwrap().uri.as_str(),
-            "file:///c%3A/x/a.erb"
-        );
+        #[cfg(windows)]
+        {
+            assert!(
+                s.get(&Url::parse("file:///C:/x/a.erb").unwrap()).is_some(),
+                "两种拼写必须命中同一文档"
+            );
+            assert_eq!(
+                s.get(&Url::parse("file:///C:/x/a.erb").unwrap()).unwrap().uri.as_str(),
+                "file:///c%3A/x/a.erb"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            // 非 Windows：`file:///c%3A/…` 不是可转换路径，两种拼写本就不是同一文档。
+            assert!(s.get(&Url::parse("file:///C:/x/a.erb").unwrap()).is_none());
+        }
     }
 }

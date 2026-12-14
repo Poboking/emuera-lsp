@@ -107,7 +107,9 @@ fn nearest_name(ctx: &Ctx, target: &str) -> Option<String> {
             best = Some((d, name.to_string()));
         }
     };
-    for n in ctx.index.user_methods() {
+    // 候选面用 labels（全部 `@` 标签 + `#FUNCTION*` 声明）：`user_methods` 只是解析器输入，
+    // 里面没有普通 `@` 标签，拿它做拼写纠正会漏掉绝大多数函数。
+    for n in ctx.index.labels() {
         consider(n);
     }
     for d in ctx.analysis.defs.iter() {
@@ -213,6 +215,24 @@ mod tests {
         assert!(t.iter().any(|s| s.contains("改为相近的定义")), "{t:?}");
     }
 
+    #[test]
+    fn typo_fix_reaches_labels_from_other_files() {
+        // 回归：候选面必须是 labels（全部 @ 标签），不是 user_methods（只有 #FUNCTION*）。
+        // 这里正解 `@PRINTLINE` 只存在于**另一个文件**且没有 #FUNCTION 声明。
+        let host = LangHost::without_project();
+        let mut index = SymbolIndex::empty();
+        let other = analyze(&host, index.user_methods(), "o.erb", "@PRINTLINE\nRETURN\n");
+        index.upsert(Url::parse("file:///o.erb").unwrap(), &other);
+        assert!(index.user_methods().is_empty(), "普通 @标签 不进方法表");
+        assert!(index.labels().contains("PRINTLINE"), "但要在 labels 里");
+
+        let text = "CALL PRINTLIN\n";
+        let doc = Document::new(Url::parse("file:///t.erb").unwrap(), 1, "erb".into(), text.to_string());
+        let a = analyze(&host, index.user_methods(), "t.erb", text);
+        let c = Ctx::new(&host, &index, &doc, &a);
+        let t = titles(code_actions(&c, Range { start: Position { line: 0, character: 6 }, end: Position { line: 0, character: 6 } }, &[]));
+        assert!(t.iter().any(|s| s.contains("改为相近的定义")), "{t:?}");
+    }
     #[test]
     fn levenshtein_basic() {
         assert_eq!(levenshtein("ABC", "ABD"), 1);

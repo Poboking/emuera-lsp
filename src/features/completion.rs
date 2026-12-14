@@ -177,7 +177,7 @@ fn push_user_functions(ctx: &Ctx, out: &mut Vec<CompletionItem>, prefix_upper: &
         }
     }
     let budget = if prefix_upper.is_empty() { MAX_UNPREFIXED_FUNCS } else { MAX_PREFIXED_FUNCS };
-    for name in ctx.index.methods_with_prefix(prefix_upper).take(budget) {
+    for name in ctx.index.labels_with_prefix(prefix_upper).take(budget) {
         if !seen.insert(name.clone()) {
             continue;
         }

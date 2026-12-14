@@ -32,6 +32,8 @@ use crate::lang::LangHost;
 pub struct FileSymbols {
     pub defs: Vec<Definition>,
     pub calls: Vec<CallSite>,
+    /// 本文件声明的用户方法名（`#FUNCTION*`，含无名形式→所属函数；大写）
+    pub method_protos: BTreeSet<String>,
     pub diag_count: usize,
 }
 
@@ -48,13 +50,19 @@ pub struct SymbolIndex {
     globals: FxHashMap<String, Vec<(Url, Definition)>>,
     /// 大写名 → 全部调用点（倒排；references/codeLens 的 O(1) 入口）
     calls_by_name: FxHashMap<String, Vec<(Url, CallSite)>>,
-    /// 所有 #FUNCTION / @ 函数名（大写）—— 语句解析器的用户方法表
+    /// **语句解析器的用户方法表**：只收 `#FUNCTION*` 声明名（大写）。
+    ///
+    /// 不要往里塞普通 `@标签`：Emuera 的语句解析器把「用户方法」排在赋值两段式之前，
+    /// 名字一旦命中就会把 `S = 0` 这类赋值抢成方法调用（上游 `3fcd36e00` 修的正是这条抢占）。
+    /// 导航/补全要看的是 [`Self::labels`]，两者刻意分开。
     user_methods: BTreeSet<String>,
     /// 名字 → 定义它的文件数（user_methods 的引用计数；删文件时不必重扫全项目）
     method_refs: FxHashMap<String, usize>,
-    /// 项目里声明过的变量名（`#DIM`/`#DIMS`，大写）。语句解析器没有变量表，止误报要用它。
-    user_vars: BTreeSet<String>,
-    var_refs: FxHashMap<String, usize>,
+    /// 全部 `@标签` + `#FUNCTION*` 声明名（大写）—— 补全/跳转/typo 修复的候选面。
+    labels: BTreeSet<String>,
+    /// 名字 → 定义它的文件数（labels 的引用计数）
+    label_refs: FxHashMap<String, usize>,
+
     /// 归一键 → 客户端拼写（回包用；同一文件被客户端以另一种拼写打开过时以客户端为准）
     display: FxHashMap<Url, Url>,
     /// 方法表代际：user_methods 集合每变一次 +1（缓存键的唯一合法来源）
@@ -104,10 +112,6 @@ impl SymbolIndex {
         &self.user_methods
     }
 
-    /// 项目里声明过的变量名（`#DIM`/`#DIMS`，大写）。
-    pub fn user_vars(&self) -> &BTreeSet<String> {
-        &self.user_vars
-    }
 
     /// 方法表代际（缓存键）。
     pub fn epoch(&self) -> u64 {
@@ -119,9 +123,14 @@ impl SymbolIndex {
         self.display.get(uri).cloned().unwrap_or_else(|| uri.clone())
     }
 
+    /// 全部标签名（`@` + `#FUNCTION*`，大写）。补全、typo 修复用。
+    pub fn labels(&self) -> &BTreeSet<String> {
+        &self.labels
+    }
+
     /// 名字前缀区间（BTreeSet::range，O(log n + 命中数)）。
-    pub fn methods_with_prefix<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a String> + 'a {
-        let set = &self.user_methods;
+    pub fn labels_with_prefix<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a String> + 'a {
+        let set = &self.labels;
         let upper = prefix.to_string();
         set.range(upper.clone()..).take_while(move |n| n.starts_with(&upper))
     }
@@ -131,7 +140,7 @@ impl SymbolIndex {
     }
 
     pub fn known_name(&self, name_upper: &str) -> bool {
-        self.defs.contains_key(name_upper) || self.user_methods.contains(name_upper)
+        self.defs.contains_key(name_upper) || self.labels.contains(name_upper)
     }
 
     /// 名字的定义点（可能有多个：重复定义是语料里真实存在的脏东西；
@@ -211,18 +220,20 @@ impl SymbolIndex {
         let file = FileSymbols {
             defs: analysis.defs.clone(),
             calls: analysis.calls.clone(),
+            method_protos: analysis.method_protos.clone(),
             diag_count: analysis.diags.len(),
         };
 
-        let mut methods_here: FxHashSet<String> = FxHashSet::default();
-        let mut vars_here: FxHashSet<String> = FxHashSet::default();
+        // 两套口径，别混：
+        //  - `labels`：所有 `@标签` + `#FUNCTION*` 声明 ⇒ 补全/跳转/typo 候选面；
+        //  - `user_methods`：只收 `#FUNCTION*` 声明（含无名形式→所属函数）⇒ 语句解析器的输入。
+        //    收宽了会把 `S = 0` 这类赋值抢成方法调用（上游 `3fcd36e00` 修的正是这条）。
+        let methods_here: FxHashSet<String> = file.method_protos.iter().cloned().collect();
+        let mut labels_here: FxHashSet<String> = FxHashSet::default();
         for d in &file.defs {
             let up = d.name.to_ascii_uppercase();
             if matches!(d.kind, lex::DefKind::Function | lex::DefKind::FunctionProto) {
-                methods_here.insert(up.clone());
-            }
-            if d.kind == lex::DefKind::Variable {
-                vars_here.insert(up.clone());
+                labels_here.insert(up.clone());
             }
             match d.kind {
                 // 文件级 #DIM = 全局变量：跨文件可见，但走单独的表。
@@ -250,13 +261,14 @@ impl SymbolIndex {
                 changed = true;
             }
         }
-        for name in &vars_here {
-            let e = self.var_refs.entry(name.clone()).or_insert(0);
+        for name in labels_here {
+            let e = self.label_refs.entry(name.clone()).or_insert(0);
             *e += 1;
             if *e == 1 {
-                self.user_vars.insert(name.clone());
+                self.labels.insert(name);
             }
         }
+
         if changed {
             self.epoch += 1;
         }
@@ -295,10 +307,20 @@ impl SymbolIndex {
                 }
             }
         }
-        let mut methods_here: FxHashSet<String> = FxHashSet::default();
+        let methods_here: FxHashSet<String> = old.method_protos.iter().cloned().collect();
+        let mut labels_here: FxHashSet<String> = FxHashSet::default();
         for d in &old.defs {
             if matches!(d.kind, lex::DefKind::Function | lex::DefKind::FunctionProto) {
-                methods_here.insert(d.name.to_ascii_uppercase());
+                labels_here.insert(d.name.to_ascii_uppercase());
+            }
+        }
+        for name in labels_here {
+            if let Some(c) = self.label_refs.get_mut(&name) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    self.label_refs.remove(&name);
+                    self.labels.remove(&name);
+                }
             }
         }
         let mut changed = false;
@@ -313,21 +335,7 @@ impl SymbolIndex {
                 }
             }
         }
-        let mut vars_here: FxHashSet<String> = FxHashSet::default();
-        for d in &old.defs {
-            if d.kind == lex::DefKind::Variable {
-                vars_here.insert(d.name.to_ascii_uppercase());
-            }
-        }
-        for name in vars_here {
-            if let Some(c) = self.var_refs.get_mut(&name) {
-                *c = c.saturating_sub(1);
-                if *c == 0 {
-                    self.var_refs.remove(&name);
-                    self.user_vars.remove(&name);
-                }
-            }
-        }
+
         if changed {
             self.epoch += 1;
         }
@@ -341,26 +349,24 @@ impl SymbolIndex {
     fn rebuild_method_tables(&mut self) {
         self.user_methods.clear();
         self.method_refs.clear();
-        self.user_vars.clear();
-        self.var_refs.clear();
+        self.labels.clear();
+        self.label_refs.clear();
         for f in self.files.values() {
-            let mut seen: FxHashSet<String> = FxHashSet::default();
-            let mut vars: FxHashSet<String> = FxHashSet::default();
+            // 与 upsert 同口径：方法表 = 文件声明的 `#FUNCTION*`（含无名形式）。
+            let methods: FxHashSet<String> = f.method_protos.iter().cloned().collect();
+            let mut labels: FxHashSet<String> = FxHashSet::default();
             for d in &f.defs {
                 if matches!(d.kind, lex::DefKind::Function | lex::DefKind::FunctionProto) {
-                    seen.insert(d.name.to_ascii_uppercase());
-                }
-                if d.kind == lex::DefKind::Variable {
-                    vars.insert(d.name.to_ascii_uppercase());
+                    labels.insert(d.name.to_ascii_uppercase());
                 }
             }
-            for name in seen {
+            for name in methods {
                 *self.method_refs.entry(name.clone()).or_insert(0) += 1;
                 self.user_methods.insert(name);
             }
-            for name in vars {
-                *self.var_refs.entry(name.clone()).or_insert(0) += 1;
-                self.user_vars.insert(name);
+            for name in labels {
+                *self.label_refs.entry(name.clone()).or_insert(0) += 1;
+                self.labels.insert(name);
             }
         }
         self.epoch += 1;
@@ -421,17 +427,13 @@ impl SymbolIndex {
         // 第一趟：只找 #FUNCTION 名 —— 走**逻辑行读取器**，与编译器同口径。
         // 旧实现用裸文本 strip_prefix("#FUNCTION")，会把 [SKIPSTART] / 条件分支里的声明算进
         // 用户方法表，而它们没有对应定义 ⇒ 语句位调用不报错、跳转却又找不到定义。
-        let (user_methods, user_vars): (BTreeSet<String>, BTreeSet<String>) = paths
+        let user_methods: BTreeSet<String> = paths
             .par_iter()
             .map(|p| scan_declarations(host, p))
-            .reduce(
-                || (BTreeSet::new(), BTreeSet::new()),
-                |mut a, b| {
-                    a.0.extend(b.0);
-                    a.1.extend(b.1);
-                    a
-                },
-            );
+            .reduce(BTreeSet::new, |mut a, b| {
+                a.extend(b);
+                a
+            });
 
         let mut index = SymbolIndex {
             root: Some(root.to_path_buf()),
@@ -447,7 +449,7 @@ impl SymbolIndex {
                 let text = erbcc_lang::logical::decode_bytes(&bytes);
                 let uri = Url::from_file_path(canon_path(p)).ok()?;
                 let a =
-                    lex::analyze_with_vars(host, &user_methods, &user_vars, &p.to_string_lossy(), &text);
+                    lex::analyze(host, &user_methods, &p.to_string_lossy(), &text);
                 let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if n % 64 == 0 || n == total {
                     progress(n, total);
@@ -465,15 +467,14 @@ impl SymbolIndex {
     }
 }
 
-/// 单文件的声明预扫 → (函数名集, 变量名集)，均大写。
+/// 单文件的声明预扫 → `#FUNCTION*` 声明的方法名集（大写）。
 ///
 /// 走**逻辑行读取器**（与编译器同口径）：`[SKIPSTART]` / 预处理分支里的声明会被正确排除。
 /// 旧实现是裸文本 `strip_prefix("#FUNCTION")`，会把禁用区里的声明算进用户方法表 ——
 /// 于是「语句位调用一个并不存在的函数」不报错、跳转却又找不到定义。
-fn scan_declarations(host: &Arc<LangHost>, path: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
+fn scan_declarations(host: &Arc<LangHost>, path: &Path) -> BTreeSet<String> {
     let mut methods = BTreeSet::new();
-    let mut vars = BTreeSet::new();
-    let Ok(bytes) = std::fs::read(path) else { return (methods, vars) };
+    let Ok(bytes) = std::fs::read(path) else { return methods };
     let text = erbcc_lang::logical::decode_bytes(&bytes);
     let mut reader = erbcc_lang::logical::LogicalLineReader::with_config(
         erbcc_lang::logical::split_lines(&text),
@@ -481,79 +482,36 @@ fn scan_declarations(host: &Arc<LangHost>, path: &Path) -> (BTreeSet<String>, BT
         host.project.lexer.clone(),
         host.macros().to_vec(),
     );
+    // 当前所在的 `@` 函数名：无名 `#FUNCTION` 声明的是它（语料 5,174 处全是这种写法）。
+    let mut current_fn: Option<String> = None;
     while let Ok(Some(line)) = reader.read_logical_line() {
+        if line.kind == erbcc_lang::lexer::LineKind::FunctionLabel {
+            let body = line.content.trim_start().trim_start_matches('@');
+            let stop = body
+                .find(|c: char| erbcc_lang::lexer::is_identifier_terminator(c))
+                .unwrap_or(body.len());
+            current_fn = (!stop == 0).then(|| body[..stop].to_ascii_uppercase());
+            continue;
+        }
         if line.kind != erbcc_lang::lexer::LineKind::Sharp {
             continue;
         }
         let body = line.content.trim_start();
-        if let Some(rest) = body.strip_prefix("#FUNCTION") {
-            // #FUNCTION_ / #FUNCTIONS 同族形态：跳过指令名余下的字母/下划线
-            let rest = rest.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '_');
-            let name = rest
-                .trim()
-                .split(|c: char| c == '(' || c == ',' || c.is_whitespace())
-                .next()
-                .unwrap_or("");
-            if !name.is_empty() {
-                methods.insert(name.to_ascii_uppercase());
-            }
-            continue;
-        }
-        // #DIM* 的变量名（含 CONST/DYNAMIC 等修饰符之后的名字，逗号分段，遇顶层 = 截止）
-        let up = body.to_ascii_uppercase();
-        if up.starts_with("#DIM") {
-            for name in dim_names(body) {
-                vars.insert(name.to_ascii_uppercase());
-            }
+        let Some(rest) = body.strip_prefix("#FUNCTION") else { continue };
+        // #FUNCTION_ / #FUNCTIONS / #FUNCTIONF 同族形态：跳过指令名余下的字母/下划线
+        let rest = rest.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '_');
+        let name = rest
+            .trim()
+            .split(|c: char| c == '(' || c == ',' || c.is_whitespace())
+            .next()
+            .unwrap_or("");
+        if !name.is_empty() {
+            methods.insert(name.to_ascii_uppercase());
+        } else if let Some(f) = &current_fn {
+            methods.insert(f.clone());
         }
     }
-    (methods, vars)
-}
-
-/// `#DIM*` 行 → 变量名（与 `lang::lex::split_decl_names` 同口径，这里只需名字、不要偏移）。
-fn dim_names(line: &str) -> Vec<String> {
-    let body = line.trim_start();
-    let word_len = body.find(|c: char| c.is_whitespace() || c == '(').unwrap_or(body.len());
-    let rest = body[word_len..].trim_start();
-    let decl = match rest.find('=') {
-        Some(i) => &rest[..i],
-        None => rest,
-    };
-    let mut out = Vec::new();
-    let mut cursor = 0usize;
-    // 剥修饰符
-    loop {
-        let seg = &decl[cursor..];
-        let head = seg.trim_start();
-        let stop = head.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(head.len());
-        let token = &head[..stop];
-        let up = token.to_ascii_uppercase();
-        let is_mod = matches!(
-            up.as_str(),
-            "CONST" | "REF" | "DYNAMIC" | "STATIC" | "GLOBAL" | "SAVEDATA" | "CHARADATA"
-        );
-        if is_mod {
-            let after = head[stop..].trim_start();
-            if !after.is_empty() {
-                cursor += (seg.len() - head.len()) + stop + (head[stop..].len() - after.len());
-                continue;
-            }
-        }
-        break;
-    }
-    for part in decl[cursor..].split(',') {
-        let head = part.trim_start();
-        let stop = head.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(head.len());
-        if stop == 0 {
-            continue;
-        }
-        let token = &head[..stop];
-        if token.chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        out.push(token.to_string());
-    }
-    out
+    methods
 }
 
 /// 索引统计（window/logMessage 与测试读数）。
@@ -680,6 +638,10 @@ mod tests {
         assert!(idx.globals("GOLD").is_empty());
     }
 
+    /// 盘符折叠与 `file:///c%3A/…` ↔ `file:///C:/…` 的合并**只在 Windows 上成立**：
+    /// 非 Windows 上 `file:///c%3A/…` 是一个普通的 `/c:/…` 路径，两种拼写本就是两个文件。
+    /// Linux CI 上这两条断言无意义，故整条测试按平台门控；平台无关的部分见下一条。
+    #[cfg(windows)]
     #[test]
     fn uri_spellings_share_one_entry() {
         // 回归：客户端 file:///c%3A/… 与 from_file_path 的 file:///C:/… 必须命中同一条索引记录，
@@ -698,15 +660,66 @@ mod tests {
     }
 
     #[test]
+    fn canon_path_is_platform_appropriate() {
+        // 平台无关地钉住 canon_path 的两种行为：Windows 折盘符大小写，其它平台原样返回。
+        // （上一条 URI 合并测试只能在 Windows 跑，这条保证 Linux CI 也有覆盖。）
+        let p = Path::new("X:/erb/a.erb");
+        let got = canon_path(p);
+        #[cfg(windows)]
+        assert_eq!(got, Path::new("x:/erb/a.erb"), "Windows 盘符统一小写");
+        #[cfg(not(windows))]
+        assert_eq!(got, Path::new("X:/erb/a.erb"), "非 Windows 不改路径");
+    }
+
+
+    #[test]
+    fn bare_sharp_function_declares_enclosing_label_as_method() {
+        // 语料实况：`@FOO(args)` 体内写一行**无名** `#FUNCTION`，声明的是当前函数。
+        // 这 5,174 处是 `with_user_methods` 的唯一来源（普通 `@标签` 不再进表）。
+        let mut idx = SymbolIndex::empty();
+        let a = analyze(
+            &host(),
+            &BTreeSet::new(),
+            "a.erb",
+            "@FOO(a)\n#FUNCTION\nRETURN a\n@BAR\nRETURN\n",
+        );
+        idx.upsert(Url::parse("file:///a.erb").unwrap(), &a);
+        assert!(idx.user_methods().contains("FOO"), "无名 #FUNCTION 应声明 FOO");
+        assert!(!idx.user_methods().contains("BAR"), "普通 @标签 不该进方法表");
+        assert!(idx.labels().contains("BAR"), "但要在补全/跳转候选面里");
+    }
+
+    #[test]
+    fn assignment_is_not_stolen_by_over_wide_method_table() {
+        // 上游 3fcd36e00 的抢占现场：`S` 若是用户方法，`S = 0` 会被当方法调用。
+        // 现在两重保证：① 方法表只收 #FUNCTION*；② 上游把方法分支改成赋值兜底。
+        let mut idx = SymbolIndex::empty();
+        let decl = analyze(
+            &host(),
+            &BTreeSet::new(),
+            "a.erb",
+            "@S\n#FUNCTION\nRETURN\n",
+        );
+        idx.upsert(Url::parse("file:///a.erb").unwrap(), &decl);
+        let body = analyze(&host(), idx.user_methods(), "b.erb", "S = 0\n");
+        assert!(body.diags.is_empty(), "赋值不该被判成方法调用：{:?}", body.diags);
+        assert!(
+            body.calls.iter().all(|c| c.name != "S"),
+            "更不该产出名为 S 的调用点：{:?}",
+            body.calls
+        );
+    }
+    #[test]
     fn epoch_tracks_method_table_content_not_size() {
         // 回归：改名保持 user_methods 元素个数不变，缓存也必须失效。
         let mut idx = SymbolIndex::empty();
-        let a = analyze(&host(), &BTreeSet::new(), "a.erb", "@MYFUNC\nRETURN\n");
+        // 方法表只收 `#FUNCTION*` 声明（普通 `@标签` 不再进表）。
+        let a = analyze(&host(), &BTreeSet::new(), "a.erb", "#FUNCTION MYFUNC\n@MYFUNC\nRETURN\n");
         let uri = Url::parse("file:///a.erb").unwrap();
         idx.upsert(uri.clone(), &a);
         let e0 = idx.epoch();
         assert_eq!(idx.user_methods().len(), 1);
-        let a2 = analyze(&host(), &BTreeSet::new(), "a.erb", "@OTHERQ\nRETURN\n");
+        let a2 = analyze(&host(), &BTreeSet::new(), "a.erb", "#FUNCTION OTHERQ\n@OTHERQ\nRETURN\n");
         idx.upsert(uri, &a2);
         assert_eq!(idx.user_methods().len(), 1, "个数不变");
         assert!(idx.epoch() > e0, "内容变了，代际必须前进");

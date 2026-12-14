@@ -408,7 +408,13 @@ impl<'a> StmtParser<'a> {
         self
     }
 
-    /// 注入用户 `#FUNCTION` 方法名全集（大写），开启语句位用户方法调用分类。
+    /// 注入用户 `#FUNCTION*` 方法名全集（大写；口径 = `family.rs` 的 `Collect` 预扫：
+    /// 只收 `#FUNCTION` / `#FUNCTIONS` / `#FUNCTIONF` 声明，**不要**塞普通 `@标签` 或变量名），
+    /// 开启语句位用户方法分类。
+    ///
+    /// 该分类**只做兜底**：命中集合时先按赋值两段式试判，成功即返回 `AssignStmt`（原版语句层
+    /// 没有用户方法分支，见 `parse_code_line` 步骤 3b 的 KDoc），失败才产出 `MethodStmt`。
+    /// 所以注入过宽（把普通标签/变量名塞进来）不会再把 `NAME:0 = 1` 一类赋值行打断。
     pub fn with_user_methods(mut self, methods: &'a BTreeSet<String>) -> Self {
         self.user_methods = Some(methods);
         self
@@ -496,10 +502,24 @@ impl<'a> StmtParser<'a> {
                 dest_text: String::new(),
             });
         }
-        // 3b. 用户 `#FUNCTION` 方法名 → METHOD（`LineParser.kt:211`
-        // `first in BuiltinSymbols.methods || resolver.isUserMethod(first)` 的第二支）。
-        // 内建名已在步骤 3 先行返回，这里只接用户方法；未注入集合（`None`）时行为与旧版一致。
+        // 3b. 用户 `#FUNCTION` 方法名 → METHOD —— **只许兜底**（`LineParser.kt:207-217`
+        // 的同一形态：`first in BuiltinSymbols.methods || resolver.isUserMethod(first)` 的第二支）。
+        //
+        // 原版语句层**没有**「用户方法」分支：`LogicalLineParser.cs:406-411` 只查
+        // `IdentifierDictionary.GetFunctionIdentifier`（`IdentifierDictionary.cs:497-513`，只翻
+        // `instructionDic`），查不到就落到 `:536-556` 的赋值两段式。所以这一步若排在赋值之前，
+        // 名字恰好与用户方法同名的赋值行会被 `split_args` 报成「指令后跟随非法字符 ':' / '='」。
+        // 语料里的真实碰撞：`@COLOR, ARGS`（`魔改内容/PRINT系/UI_Components_&_Tables.ERB:568`）
+        // 与 `#DIM Color`（同目录 `Toolkits.ERB:379`、`Color=GETCOLOR()` 在 `:389`）、
+        // `@ADD_TEMPTOUCH_RESET(TOUCH_INDEX)`（`fromEN/Addition/ADD_ACTIVE_TOUCH.ERB:1744`）与
+        // `#DIM SAVEDATA ADD_TEMPTOUCH_RESET`（同目录 `.ERH:16`、赋值行 `.ERB:1753`）。
+        //
+        // ⇒ 先在注入集合内**试赋值**：成功即按原版兜底返回（这类行在原版就是 SET）；
+        // 失败（真正的方法调用形 `NAME(实参)`）才判 METHOD。未注入（`None`）时与旧版逐字节一致。
         if self.user_methods.map(|s| s.contains(&upper)).unwrap_or(false) {
+            if let Ok(rec) = self.parse_assignment_line(content, line_no) {
+                return Ok(rec);
+            }
             let arg_text = self.split_args(content, name_end, line_no, &first)?;
             return Ok(StmtRecord {
                 class: "MethodStmt",
@@ -739,6 +759,65 @@ mod tests {
                 .expect("funcodes.tsv 可解析"),
         ));
         StmtParser::new(tables).with_scoped_variables(false)
+    }
+
+    fn methods(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| s.to_uppercase()).collect()
+    }
+
+    /// 用户方法注入**只能是兜底**：名字同时是变量/普通标签时，赋值行照原版走 SET。
+    ///
+    /// 三条判据全是从真实语料取的形态（注入集合故意放宽到「普通 `@标签`」，即消费方最容易
+    /// 踩的那种过宽口径）：
+    /// - `fromEN/Addition/ADD_ACTIVE_TOUCH.ERB:1753`：变量 `#DIM SAVEDATA ADD_TEMPTOUCH_RESET`
+    ///   （`.ERH:16`）与标签 `@ADD_TEMPTOUCH_RESET(TOUCH_INDEX)`（`:1744`）同名；
+    /// - `魔改内容/PRINT系/Toolkits.ERB:389`：`#DIM Color`（同目录 `Toolkits.ERB:379`）与
+    ///   语料别处 `@COLOR, ARGS`（`UI_Components_&_Tables.ERB:568`）同名；
+    /// - `COMMON_HTML.ERB:51`：`HTML_TEXT '= …` 是**字符串赋值**（`'='`），而 `@HTML_TEXT`
+    ///   是普通带参标签（`:20`）⇒ 旧口径（方法优先）会把整行判成 METHOD。
+    #[test]
+    fn injected_user_method_never_preempts_assignment() {
+        let ms = methods(&["ADD_TEMPTOUCH_RESET", "COLOR", "HTML_TEXT"]);
+        let p = parser().with_user_methods(&ms);
+
+        let rec = p.parse_code_line("ADD_TEMPTOUCH_RESET:0 = 1", 1753).expect("带下标的变量写入应可解析");
+        assert_eq!(rec.class, "AssignStmt");
+        assert_eq!(rec.code, "SET");
+        assert_eq!(rec.extra, "op=ASSIGNMENT");
+        // 左值原文含运算符前那个空格（与原版 dest 词列切法一致），只裁尾部空白后比对。
+        assert_eq!(rec.dest_text.trim_end(), "ADD_TEMPTOUCH_RESET:0");
+
+        let rec = p.parse_code_line("Color=GETCOLOR();获取口上色", 389).expect("紧贴 '=' 的赋值应可解析");
+        assert_eq!(rec.class, "AssignStmt");
+        assert_eq!(rec.dest_text, "Color");
+
+        let rec = p
+            .parse_code_line("HTML_TEXT '= REPLACE(HTML_TEXT, \"<br>\", \"\") ;remove existing line breaks", 51)
+            .expect("字符串赋值 '=' 应可解析");
+        assert_eq!(rec.class, "AssignStmt");
+        assert_eq!(rec.extra, "op=ASSIGNMENT_STR");
+        assert_eq!(rec.dest_text.trim_end(), "HTML_TEXT");
+    }
+
+    /// 兜底方向不变：真正的方法语句（名后有分隔符、赋值两段式判不出）仍落 METHOD。
+    #[test]
+    fn injected_user_method_call_stays_method() {
+        let ms = methods(&["FOO"]);
+        let p = parser().with_user_methods(&ms);
+        let rec = p.parse_code_line("FOO (1)", 1).expect("方法语句应可解析");
+        assert_eq!(rec.class, "MethodStmt");
+        assert_eq!(rec.code, "METHOD");
+        assert_eq!(rec.extra, "label=FOO");
+        assert_eq!(rec.arg_text, "(1)");
+    }
+
+    /// 未注入集合（`None`）时行为与旧版一致：同样的行直接走赋值兜底。
+    #[test]
+    fn no_injection_keeps_plain_assignment() {
+        let rec = parser().parse_code_line("ADD_TEMPTOUCH_RESET:0 = 1", 1753).expect("赋值行应可解析");
+        assert_eq!(rec.class, "AssignStmt");
+        let rec = parser().parse_code_line("FOO (1)", 1).expect_err("未注入时方法形应报错");
+        assert!(rec.message.contains("无法解释为赋值语句"), "{}", rec.message);
     }
 
     /// 语料实样（`衣服/PANTS.ERB:244`）：`++V:(F(ARG))` 带下标也是自增。

@@ -1258,7 +1258,7 @@ impl ErbLexer {
                 self.config
                     .macros
                     .iter()
-                    .map(|(k, v)| (k.to_uppercase(), v.clone()))
+                    .map(|(k, v)| (crate::java_unicode_upper::uppercase_str(k), v.clone()))
                     .collect(),
             )
         } else {
@@ -1285,7 +1285,7 @@ impl ErbLexer {
                         {
                             lookup.get(t.text.as_str()).cloned()
                         } else {
-                            lookup.get(&t.text.to_uppercase()).cloned()
+                            lookup.get(&crate::java_unicode_upper::uppercase_str(&t.text)).cloned()
                         }
                     } else {
                         lookup.get(&t.text).cloned()
@@ -1542,7 +1542,7 @@ impl ErbLexer {
         if keyword.is_empty() {
             return Err(LexError::new("解釈できない#行です", line_no, -1).with_file(filename));
         }
-        let upper = keyword.to_uppercase();
+        let upper = crate::java_unicode_upper::uppercase_str(&keyword);
         let tokens = if matches!(upper.as_str(), "LOCALSIZE" | "LOCALSSIZE" | "LOCALFSIZE" | "DIM" | "DIMS")
         {
             self.analyse(&mut st, LexEnd::EoL, flag::ASSIGNMENT, line_no)?
