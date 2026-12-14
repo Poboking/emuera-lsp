@@ -490,7 +490,7 @@ fn scan_declarations(host: &Arc<LangHost>, path: &Path) -> BTreeSet<String> {
             let stop = body
                 .find(|c: char| erbcc_lang::lexer::is_identifier_terminator(c))
                 .unwrap_or(body.len());
-            current_fn = (!stop == 0).then(|| body[..stop].to_ascii_uppercase());
+            current_fn = (stop != 0).then(|| body[..stop].to_ascii_uppercase());
             continue;
         }
         if line.kind != erbcc_lang::lexer::LineKind::Sharp {
