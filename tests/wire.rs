@@ -108,6 +108,19 @@ impl Client {
     }
 
     fn send(&mut self, msg: Value) {
+        // 记下自己发出的每一条（与服务端 trace 对时间线：到底是「没发」还是「服务端没处理」）。
+        {
+            use std::io::Write;
+            let path = format!("{}.client", self.trace_path.display());
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let label = msg
+                    .get("method")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("id={}", msg.get("id").and_then(|v| v.as_i64()).unwrap_or(-1)));
+                let _ = writeln!(f, "sent {label}");
+            }
+        }
         let body = serde_json::to_vec(&msg).expect("序列化");
         write!(self.stdin, "Content-Length: {}\r\n\r\n", body.len()).expect("写头");
         self.stdin.write_all(&body).expect("写体");
@@ -137,7 +150,12 @@ impl Client {
         }
         let lines: Vec<&str> = text.lines().collect();
         let tail = &lines[lines.len().saturating_sub(25)..];
-        format!("\n--- 服务端 trace 末尾 ---\n{}", tail.join("\n"))
+        let client = std::fs::read_to_string(format!("{}.client", self.trace_path.display())).unwrap_or_default();
+        format!(
+            "\n--- 服务端 trace 末尾 ---\n{}\n--- 测试端发出 ---\n{}",
+            tail.join("\n"),
+            client.trim_end()
+        )
     }
 
     fn stderr_dump(&self) -> String {

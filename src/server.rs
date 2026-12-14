@@ -202,6 +202,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     loop {
         let timeout = world.diag_due.map(|d| d.saturating_duration_since(Instant::now()));
+        trace_msg(&format!("loop 等事件 timeout={:?} dirty={}", timeout, world.dirty.len()));
         let ev = match timeout {
             Some(t) => match rx.recv_timeout(t) {
                 Ok(e) => Some(e),
@@ -1052,11 +1053,13 @@ fn rebuild_index(world: &mut World, root: PathBuf) {
 
 /// 把脏文档的诊断跑一遍（去抖到期时调用）。
 fn flush_diagnostics(world: &mut World) {
+    trace_msg(&format!("flush 进入 · dirty={}", world.dirty.len()));
     world.diag_due = None;
     if world.dirty.is_empty() {
         return;
     }
     let uris: Vec<Url> = world.dirty.drain().collect();
+    trace_msg(&format!("flush 开始 {} 条", uris.len()));
     for uri in uris {
         // 版本守卫：分析取的是「当前版本」，期间若又变，下一次 didChange 会再排一次。
         let Some(doc) = world.docs.get(&uri).cloned() else { continue };
@@ -1067,7 +1070,9 @@ fn flush_diagnostics(world: &mut World) {
         // 回灌索引：让「引用/改名/跳转」看到的是缓冲区里的最新位置，
         // 而不是上一次保存时的旧行号（旧实现跨文件编辑会因此错位）。
         world.index.write().unwrap().upsert(uri.clone(), &analysis);
+        trace_msg(&format!("flush 回灌索引 {uri}"));
         let diags = diagnostics_of(&doc, &analysis);
+        trace_msg(&format!("flush 发布 {uri} · {} 条", diags.len()));
         publish_diagnostics(world, uri, diags);
     }
 }
