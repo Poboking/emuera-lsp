@@ -7,6 +7,18 @@
 //! 打完就退出。早前这些参数会被当成「无参数」直接进 LSP 主循环，于是 `emuera-lsp --version`
 //! 在终端里表现成「挂住不动」—— 而排障说明第一句恰恰就是让用户跑它。
 
+/// 启动期文件日志：设了 `EMUERA_LSP_LOG=<路径>` 就逐行追加。
+///
+/// 为什么需要：语言服务是被编辑器拉起的，stderr 往往没人接；「起没起来、读到什么参数、
+/// 为什么退出」只能靠文件留痕。VS Code 扩展会把这条日志指到系统临时目录（见 extension.ts）。
+fn log_start(msg: &str) {
+    use std::io::Write;
+    let Ok(path) = std::env::var("EMUERA_LSP_LOG") else { return };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "[{}] {msg}", env!("CARGO_PKG_VERSION"));
+    }
+}
+
 fn main() {
     // 崩溃也要留下线索：panic 默认输出到 stderr，这里补一行来源标识。
     let default_hook = std::panic::take_hook();
@@ -39,10 +51,13 @@ fn main() {
         }
     }
 
+    log_start(&format!("start pid={} args={:?}", std::process::id(), args));
     if let Err(e) = emuera_lsp::server::run() {
+        log_start(&format!("exit with error: {e}"));
         eprintln!("[emuera-lsp] 启动失败: {e}");
         std::process::exit(1);
     }
+    log_start("exit ok");
 }
 
 fn print_help() {

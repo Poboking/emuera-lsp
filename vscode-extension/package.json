@@ -9,7 +9,11 @@
   "engines": { "vscode": "^1.82.0" },
   "categories": ["Programming Languages", "Linters"],
   "keywords": ["emuera", "erb", "eratw", "language-server"],
-  "activationEvents": ["onLanguage:erb"],
+  "activationEvents": [
+    "onStartupFinished",
+    "onLanguage:erb",
+    "onLanguage:erabasic"
+  ],
   "main": "./out/extension.js",
   "contributes": {
     "languages": [

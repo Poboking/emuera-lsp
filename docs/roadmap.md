@@ -110,6 +110,17 @@
 | `emuera-lsp --version` 在终端里挂住 | 所有参数被忽略，直接进 LSP 协议循环等 stdin；而排障说明第一条就是让用户跑它 | `--version/--help/--doctor` 打完即退；未知参数打印用法并退出码 2 | `wire.rs::cli_self_checks_do_not_hang` |
 | `cargo test` 里跨文件跳转偶发「等到超时」 | 测试手搓的 URI 没做百分号编码，与服务端回包的编码形式不等 | `tests/e2e_real.py::path_uri` 用 `urllib.parse.quote`；`tests/audit.py` 同口径 | 审计脚本本身 |
 
+## VS Code 真机验证发现并修掉的问题（第四轮）
+
+| 现象 | 根因 | 修法 |
+|---|---|---|
+| 打包安装后在真 VS Code 里「装了但什么也没发生」 | ① 扩展只按 `language: 'erb'` 过滤，而社区 `erabasic-emee` 把 `.erb` 注册成 `erabasic`；② 自定义 profile 下工作区未信任（Restricted Mode）会直接不运行第三方扩展 | 文档 `<documentSelector>` 改为**文件模式** `**/*.{erb,ERB,erh,ERH,erd,ERD}`（与语言 id 无关）+ `onStartupFinished` 激活 + 「工作区有 `ERB/` 或已开 ERB 文件」闸；README 写明工作区信任与编码两个前置条件 |
+| `Pending response rejected since connection got disposed` | `ServerOptions` 的**对象**形式在本机 VS Code 1.150 上子进程没起来，且 stderr 被吞 | 改成**工厂函数**形式 spawn，把 spawn 错误与 stderr 写进 `%TEMP%\emuera-lsp-ext.log` |
+| 语言服务起不来时无从排查 | 编辑器拉起进程，stderr 通常没人接 | 服务端支持 `EMUERA_LSP_LOG=<路径>` 追加启动/退出日志；扩展自动指向同一文件 |
+
+验证记录：`npm install` → `tsc` 零错误；`vsce package` 产出 323 文件 / 474 KB；安装注册表与目录结构正确；
+信任工作区启动后扩展激活 → 拉起子进程（日志有 `start pid=…`）→ `client started`。
+
 ## 三轮打磨后的剩余项
 
 已完成（三轮）：调用层级、权威调用点抽取、索引进度条、语义 delta、code lens、

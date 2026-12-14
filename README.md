@@ -48,6 +48,9 @@ npx @vscode/vsce package --no-dependencies
 code --install-extension emuera-erb-0.1.0.vsix
 ```
 
+扩展已在本机 VS Code 1.150 上装过、跑过（激活 → 拉起服务端 → 连上）。两个前置条件：
+**信任工作区**（Restricted Mode 下第三方扩展不会运行）、**先设编码**。
+
 **.ERB 多是 Shift-JIS，先设编码再打开项目**（否则乱码，诊断会全错）：
 
 ```jsonc
