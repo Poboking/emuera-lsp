@@ -122,10 +122,26 @@ pub fn utf16_to_byte(line: &str, character: u32) -> u32 {
     line.len() as u32
 }
 
-/// 行内字节偏移 → 行内 UTF-16 列。
+/// 把任意字节偏移**夹到字符边界**（向下取整，越界取行尾）。
+///
+/// 为什么必须夹：定义/调用点的偏移量是在「逻辑行内容」上算的，而 LSP 要的是「物理行」里的列。
+/// ERB 的 `{}` 连续块会把多行拼成一条逻辑行，偏移量因此可能落在物理首行之外、甚至落在某个
+/// 多字节字符中间 —— 直接 `&line[..byte]` 会 panic（实测：code lens 在带全角缩进的语料文件上
+/// 直接 panic，`end byte index 17 is not a char boundary`）。
+pub fn clamp_boundary(line: &str, byte: usize) -> usize {
+    if byte >= line.len() {
+        return line.len();
+    }
+    let mut at = byte;
+    while at > 0 && !line.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// 行内字节偏移 → 行内 UTF-16 列（偏移不合法时先夹到字符边界，绝不 panic）。
 pub fn byte_to_utf16_col(line: &str, byte: u32) -> u32 {
-    let byte = (byte as usize).min(line.len());
-    utf16_len(&line[..byte])
+    utf16_len(&line[..clamp_boundary(line, byte as usize)])
 }
 
 /// 字节偏移前一个字符的起点（`at == 0` 时 `None`）。
@@ -202,9 +218,12 @@ pub fn word_at_bare(line: &str, character: u32) -> Option<&str> {
 
 /// 行内字节区间 → LSP `Range`。
 pub fn range_in_line(line_text: &str, line_no: u32, start: usize, end: usize) -> lsp_types::Range {
+    let s = byte_to_utf16_col(line_text, start as u32);
+    // 起点已夹过边界；终点若被夹到起点之前（同一多字节字符内部），就用起点，保证 range 非反序。
+    let e = byte_to_utf16_col(line_text, end as u32).max(s);
     lsp_types::Range {
-        start: Position { line: line_no, character: byte_to_utf16_col(line_text, start as u32) },
-        end: Position { line: line_no, character: byte_to_utf16_col(line_text, end as u32) },
+        start: Position { line: line_no, character: s },
+        end: Position { line: line_no, character: e },
     }
 }
 
@@ -236,6 +255,23 @@ mod tests {
         let idx = LineIndex::new(t);
         assert_eq!(idx.line_count(), 2);
         assert_eq!(idx.line_text(t, 1), Some(""));
+    }
+
+    #[test]
+    fn out_of_boundary_offsets_never_panic() {
+        // 语料里这两类都很常见：全角缩进 + 逻辑行合并（`{}` 块）导致偏移量超出物理首行。
+        let line = "　　　PRINTFORML 写点东西";
+        for byte in 0..(line.len() + 4) {
+            let col = byte_to_utf16_col(line, byte as u32);
+            assert!(col <= utf16_len(line), "byte {byte} → {col}");
+        }
+        // 落在多字节字符内部：夹到字符起点，且 range 不外翻
+        let inside = clamp_boundary(line, 15);
+        assert!(line.is_char_boundary(inside));
+        let r = range_in_line(line, 3, 17, 15);
+        assert!(r.start.character <= r.end.character, "{r:?}");
+        // 越界：夹到行尾
+        assert_eq!(byte_to_utf16_col(line, 9999), utf16_len(line));
     }
 
     #[test]

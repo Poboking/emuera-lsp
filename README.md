@@ -113,6 +113,19 @@ vim.lsp.enable("emuera_lsp")
 
 ---
 
+## 命令行自检
+
+```bash
+emuera-lsp --version        # 版本
+emuera-lsp --help           # 用法（VS Code / Neovim / Zed 接入提示）
+emuera-lsp --doctor [根]    # 项目上下文自检：根目录 / 源文件数 / 装载耗时 / 宏表 / 改名表 / 关键字
+```
+
+`--doctor` 是排障第一条命令：它把「有没有识别到项目根、宏表与改名表装了多少、关键字符号表多大」
+一次打全。**这些参数不会进协议循环**（早前 `--version` 会被当成无参数直接跑 LSP，终端里表现为挂住）。
+
+---
+
 ## 开发
 
 ```bash
@@ -122,6 +135,7 @@ ERATW_GAMEDIR=<游戏根> cargo test -p emuera-lsp --test corpus -- --nocapture 
 cargo test -p erbcc-lang -- --skip erbcc_version_reads_from_core_vm_source      # 语言前端
 ```
 
+- 端到端审计（真项目 + 真语料的 31 项操作检查）：`python tests/audit.py target/release/emuera-lsp <游戏根>`
 - 架构与模块分工：[`docs/architecture.md`](docs/architecture.md)
 - 性能读数与基准方法：[`docs/performance.md`](docs/performance.md)
 - 诊断判据、误报实验与已知边界：[`docs/diagnostics.md`](docs/diagnostics.md)

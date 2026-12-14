@@ -35,8 +35,14 @@ def read_loop(stream, out):
 
 
 def path_uri(p):
+    """绝对路径 → `file:///` URI。
+
+    非 ASCII 必须百分号编码：LSP 客户端（VS Code）就是这么发的，服务端回的也是编码形式；
+    不编码的话「回包 URI != 请求 URI」，任何按 URI 匹配的测试都会假挂起。
+    """
+    from urllib.parse import quote
     p = os.path.abspath(p).replace("\\", "/")
-    return "file:///" + p
+    return "file:///" + quote(p, safe="/:")
 
 
 def main():

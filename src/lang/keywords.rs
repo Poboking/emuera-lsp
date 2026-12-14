@@ -93,6 +93,11 @@ impl KeywordIndex {
         self.families.is_empty()
     }
 
+    /// 关键字总条数（`--doctor` 自检与测试用）。
+    pub fn len(&self) -> usize {
+        self.families.iter().map(|f| f.entries.len()).sum()
+    }
+
     /// 该族的关键字（找不到 → `None`，调用方据此决定「不猜」）。
     ///
     /// 顺序：CSV 系统族（`CFLAG` 这类）优先；否则查 ERD 用户变量表，把同一变量各维的关键字

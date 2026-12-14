@@ -39,6 +39,29 @@ python crates/erbcc-lang/sync.py --upstream <...>/tools/erbcc-rs --check  # 只�
 - 上游改了前端之后的标准动作：`sync.py` → `cargo test -p erbcc-lang` → `cargo test -p emuera-lsp`
   → 语料闸（若手上有语料）→ 提交。**不要**手改 `crates/erbcc-lang/src/*.rs`（会破坏 sha 校验）。
 
+## 端到端审计（`tests/audit.py`）
+
+`tests/wire.rs` 用合成小文件钉协议**形状**；`tests/audit.py` 反过来：用真项目真语料跑 31 项
+**组合操作**，找「形状对但内容胡来」的问题 —— 列算错、跳到错位置、rename 改错范围、
+legend 对不上、无项目根时崩。
+
+```bash
+python tests/audit.py target/release/emuera-lsp <游戏根>
+```
+
+它抓到过两个真 bug（都已修，见 `docs/roadmap.md` 的「已修复」小节）：
+
+1. **code lens 在多字节字符上 panic**：定义/调用点的偏移量是在「逻辑行内容」上算的，而
+   `{}` 连续块会把多行拼成一条逻辑行，偏移量因此可能落在物理首行之外、甚至落在某个多字节
+   字符中间 —— `&line[..byte]` 直接 panic。修法：`text::clamp_boundary` 把所有偏移量夹到字符
+   边界，`range_in_line` 保证 range 非反序，并加回归单测（`out_of_boundary_offsets_never_panic`）。
+2. **`--version` 挂住**：早前所有参数都被忽略直接进协议循环；现在 `--version/--help/--doctor`
+   打完就退出，未知参数退出码 2（`wire.rs::cli_self_checks_do_not_hang` 钉住）。
+
+写这类测试的一个坑：**URI 必须百分号编码**。VS Code 发的是编码形式，服务端回的也是编码形式；
+测试里手搓 `file:///C:/含中文/...` 不带编码，按 URI 匹配的等待就永远等不到 —— 表现是「测试挂起」
+而不是断言失败。
+
 ## CI
 
 `.github/workflows/ci.yml`：语言前端自测 → 服务单测 + 线协议 → release 构建 → 上传二进制。

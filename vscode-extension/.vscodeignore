@@ -1,6 +1,6 @@
-out/**
-node_modules/**
 src/**
+node_modules/.bin/**
 .vscode/**
 tsconfig.json
 *.vsix
+out/**/*.map

@@ -7,3 +7,4 @@ vscode-extension/out/
 *.vsix
 __pycache__/
 *.pyc
+zed-extension/Cargo.lock

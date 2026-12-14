@@ -102,6 +102,14 @@
 | 发布产物（GitHub Release） | [ ] | tag + 三平台二进制；等发版决定 |
 | Issue/PR 模板 | [ ] | 低优先 |
 
+## 已修复的真 bug（端到端审计抓到）
+
+| 现象 | 根因 | 修法 | 回归 |
+|---|---|---|---|
+| code lens 在真语料文件上 panic：`end byte index 17 is not a char boundary; it is inside '写'` | 定义/调用点的偏移量算在「逻辑行内容」上，`{}` 连续块会把多行拼成一条逻辑行，偏移量因此可能超出物理首行、落在多字节字符中间；`&line[..byte]` 直接 panic | `text::clamp_boundary` 夹到字符边界 + `range_in_line` 保证非反序；`byte_to_utf16_col` 永不 panic | `text::tests::out_of_boundary_offsets_never_panic` |
+| `emuera-lsp --version` 在终端里挂住 | 所有参数被忽略，直接进 LSP 协议循环等 stdin；而排障说明第一条就是让用户跑它 | `--version/--help/--doctor` 打完即退；未知参数打印用法并退出码 2 | `wire.rs::cli_self_checks_do_not_hang` |
+| `cargo test` 里跨文件跳转偶发「等到超时」 | 测试手搓的 URI 没做百分号编码，与服务端回包的编码形式不等 | `tests/e2e_real.py::path_uri` 用 `urllib.parse.quote`；`tests/audit.py` 同口径 | 审计脚本本身 |
+
 ## 三轮打磨后的剩余项
 
 已完成（三轮）：调用层级、权威调用点抽取、索引进度条、语义 delta、code lens、

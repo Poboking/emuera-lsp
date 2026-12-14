@@ -355,6 +355,24 @@ fn code_lens_and_semantic_delta_answer_over_wire() {
 }
 
 #[test]
+fn cli_self_checks_do_not_hang() {
+    // 回归：早前 `--version` 会被当成「无参数」直接进 LSP 主循环，终端里表现成挂住不动，
+    // 而排障说明第一句就是让用户跑它。
+    let exe = env!("CARGO_BIN_EXE_emuera-lsp");
+    let out = std::process::Command::new(exe)
+        .arg("--version")
+        .output()
+        .expect("跑 --version");
+    assert!(out.status.success(), "退出码 {:?}", out.status);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.starts_with("emuera-lsp "), "{text}");
+
+    let bad = std::process::Command::new(exe).arg("--bogus").output().expect("跑 --bogus");
+    assert_eq!(bad.status.code(), Some(2), "未知参数应退出 2");
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("未知参数"));
+}
+
+#[test]
 fn workspace_symbol_streams_partial_results() {
     let mut c = Client::spawn();
     let root = temp_root("wsym");
