@@ -256,10 +256,13 @@ fn temp_root(tag: &str) -> std::path::PathBuf {
 }
 
 fn file_uri(dir: &std::path::Path, name: &str) -> String {
+    // 必须用 `Url::from_file_path` 构造，不能拼字符串：Linux 上路径本身以 `/` 开头，
+    // `"file:///" + "/tmp/…"` 会拼成 `file:////tmp/…`（多一个斜杠），服务端发布的是
+    // `file:///tmp/…`，两边永远对不上 —— 这正是 6 条测试在 Linux CI 上「等消息超时」的真因。
     let p = dir.join(name);
-    let mut s = String::from("file:///");
-    s.push_str(&p.to_string_lossy().replace('\\', "/"));
-    s
+    lsp_types::Url::from_file_path(&p)
+        .unwrap_or_else(|_| panic!("无法把路径转成 URI：{}", p.display()))
+        .to_string()
 }
 
 #[test]
@@ -454,7 +457,9 @@ fn call_hierarchy_walks_both_directions() {
 #[test]
 fn code_lens_and_semantic_delta_answer_over_wire() {
     let mut c = Client::spawn();
-    let root_dir = std::path::PathBuf::from(".");
+    // 必须给**绝对**路径：`Url::from_file_path` 不接受相对路径（旧实现拼字符串，
+    // 于是 `./lens.ERB` 也能凑出一个 uri，但那不是合法文件 URI）。
+    let root_dir = temp_root("lens");
     c.initialize_with(
         Some(file_uri(&root_dir, "x.ERB")),
         json!({ "codeLens": true, "debounceMs": 20 }),

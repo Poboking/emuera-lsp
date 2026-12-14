@@ -494,7 +494,9 @@ fn stmt_error_diag(
         end_col: (col + 1).min(line_len.max(col)),
         severity: Sev::Error,
         code: "erb-syntax",
-        message: e.message.clone(),
+        // 上游把行内哨兵字符原样写进消息（`"…は代入演算子として認識できません"` 里的那个字符
+        // 其实是 EOS `\u{0}`）。编辑器里会显示成一个空白/方框，看不出发生了什么 —— 换成可读写法。
+        message: e.message.replace('\u{0}', "行末(EOS)"),
     }
 }
 
