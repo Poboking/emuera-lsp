@@ -46,6 +46,8 @@ struct Client {
     stderr_tail: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
     /// 收到过的 publishDiagnostics 的 URI（超时时用来判断是「没发」还是「URI 对不上」）。
     diag_uris: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// 当前在等谁（比对失败时把期望值一并打出来）。
+    expect: Option<String>,
     /// 服务端 trace 文件（EMUERA_LSP_LOG）：失败时打印末尾，定位「处理到哪条消息为止」。
     trace_path: std::path::PathBuf,
     next_id: i64,
@@ -104,7 +106,7 @@ impl Client {
                 }
             }
         });
-        Self { child, stdin, rx, reader_error, stderr_tail, diag_uris: Default::default(), trace_path, next_id: 1 }
+        Self { child, stdin, rx, reader_error, stderr_tail, diag_uris: Default::default(), expect: None, trace_path, next_id: 1 }
     }
 
     fn send(&mut self, msg: Value) {
@@ -178,13 +180,16 @@ impl Client {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            assert!(!left.is_zero(), "等消息超时（30 s）{}{}{}", self.diag_dump(), self.trace_dump(), self.stderr_dump());
+            assert!(!left.is_zero(), "等消息超时（30 s）\n期望={:?}{}{}{}", self.expect, self.diag_dump(), self.trace_dump(), self.stderr_dump());
             match self.rx.recv_timeout(left.min(Duration::from_millis(500))) {
                 Ok(m) => {
                     if m.get("method").and_then(|x| x.as_str()) == Some("textDocument/publishDiagnostics") {
                         if let Ok(mut v) = self.diag_uris.lock() {
-                            if v.len() < 8 {
-                                v.push(m["params"]["uri"].as_str().unwrap_or("").to_string());
+                            if v.len() < 4 {
+                                // 存整段 params（截断）：URI 只是其中一项，字段名写错或大小写不同
+                                // 都会让比对失败，光看 uri 值看不出来。
+                                let raw = m["params"].to_string();
+                                v.push(raw.chars().take(400).collect());
                             }
                         }
                     }
@@ -686,7 +691,8 @@ fn open_doc(c: &mut Client, uri: &str, text: &str) {
 }
 
 fn wait_diag(c: &mut Client, uri: &str) {
-    // 失败信息由 `Client::wait_for` 统一带上（含已收到的诊断 URI 与 stderr 末尾）。
+    // 失败信息由 `Client::wait_for` 统一带上（含期望值、已收到的诊断 URI、trace 与 stderr）。
+    c.expect = Some(uri.to_string());
     c.wait_for(|m| {
         m.get("method").and_then(|x| x.as_str()) == Some("textDocument/publishDiagnostics")
             && m["params"]["uri"].as_str() == Some(uri)
