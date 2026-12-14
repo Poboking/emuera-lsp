@@ -148,6 +148,23 @@ python tests/audit.py target/release/emuera-lsp <游戏根>         # 真语料 
 ERATW_GAMEDIR=<游戏根> ERATW_DIM_DUMP_TSV=target/dims.tsv cargo test --test dim_parity
 ```
 
+### 发布 crate
+
+两个包按依赖顺序发：`erbcc-lang` 先，`emuera-lsp` 后。根 `Cargo.toml` 对语言前端的依赖同时写
+`path` 与 `version`（仓库内编译走 path，打包上传时 Cargo 会换成 crates.io 上的版本），两处版本必须一致；
+只写 `path` 时 `cargo publish` 会在解析依赖阶段失败。
+
+```bash
+cargo login                 # 写入本机 credentials；CI 环境改用 CARGO_REGISTRY_TOKEN
+cargo publish -p erbcc-lang
+# 等 crates.io 索引能查到刚上传的 erbcc-lang 版本后再发主包（新版本有短暂传播延迟）
+cargo publish -p emuera-lsp
+
+# 未上传前做本地打包预检（erbcc-lang 还没上架时用 patch 让主包也能完成 package 验证）
+cargo package -p erbcc-lang
+cargo package -p emuera-lsp --config 'patch.crates-io.erbcc-lang.path="crates/erbcc-lang"'
+```
+
 `crates/erbcc-lang` 是从 `eratw-android-port` 的 `tools/erbcc-rs` 逐字节抽取的语言前端，不要手改：
 
 ```bash

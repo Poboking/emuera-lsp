@@ -27,7 +27,7 @@ rayon = "1"
 # 语义真源：语言前端（词法器 / 逻辑行 / 语句解析 / 词表）。
 # 这是本仓 workspace 的成员 crate，由 crates/erbcc-lang/sync.py 从上游 erbcc-rs 抽取并带漂移闸。
 # 走 workspace path ⇒ clone 即可 `cargo build`，不要求同机 checkout 兄弟仓。
-erbcc-lang = { path = "crates/erbcc-lang" }
+erbcc-lang = { path = "crates/erbcc-lang", version = "0.1.0" }
 
 [profile.release]
 opt-level = 3
