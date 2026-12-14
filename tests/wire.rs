@@ -42,6 +42,10 @@ struct Client {
     rx: Receiver<Value>,
     /// 读线程看到 EOF 或读帧出错时置位，超时报告里带上真因。
     reader_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// 服务端 stderr 的末尾若干行：诊断「服务端静默」时这是唯一线索（不读它还会把管道写满卡死子进程）。
+    stderr_tail: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    /// 收到过的 publishDiagnostics 的 URI（超时时用来判断是「没发」还是「URI 对不上」）。
+    diag_uris: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     next_id: i64,
 }
 
@@ -56,6 +60,20 @@ impl Client {
             .expect("起服务进程");
         let stdin = child.stdin.take().expect("stdin");
         let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+        let stderr = child.stderr.take().expect("stderr");
+        let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let tail = stderr_tail.clone();
+        std::thread::spawn(move || {
+            // 必须持续读走 stderr：管道写满（~64 KB）会让服务端阻塞在 write 上，表现就是「静默」。
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Ok(mut q) = tail.lock() {
+                    if q.len() >= 200 {
+                        q.pop_front();
+                    }
+                    q.push_back(line);
+                }
+            }
+        });
         let (tx, rx) = channel();
         let reader_error = std::sync::Arc::new(std::sync::Mutex::new(None));
         let err = reader_error.clone();
@@ -77,7 +95,7 @@ impl Client {
                 }
             }
         });
-        Self { child, stdin, rx, reader_error, next_id: 1 }
+        Self { child, stdin, rx, reader_error, stderr_tail, diag_uris: Default::default(), next_id: 1 }
     }
 
     fn send(&mut self, msg: Value) {
@@ -98,20 +116,48 @@ impl Client {
         self.send(json!({"jsonrpc": "2.0", "method": method, "params": params}));
     }
 
+    fn diag_dump(&self) -> String {
+        let uris = self.diag_uris.lock().map(|v| v.clone()).unwrap_or_default();
+        format!("\n--- 已收到的 publishDiagnostics URI ---\n{uris:#?}")
+    }
+
+    fn stderr_dump(&self) -> String {
+        let q = match self.stderr_tail.lock() {
+            Ok(q) => q,
+            Err(_) => return "（stderr 锁中毒）".to_string(),
+        };
+        if q.is_empty() {
+            return "（服务端 stderr 为空）".to_string();
+        }
+        let mut s = String::from("\n--- 服务端 stderr 末尾 ---\n");
+        for line in q.iter().rev().take(20).collect::<Vec<_>>().into_iter().rev() {
+            s.push_str(line);
+            s.push('\n');
+        }
+        s
+    }
+
     fn wait_for(&mut self, pred: impl Fn(&Value) -> bool) -> Value {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            assert!(!left.is_zero(), "等消息超时（30 s）");
+            assert!(!left.is_zero(), "等消息超时（30 s）{}{}", self.diag_dump(), self.stderr_dump());
             match self.rx.recv_timeout(left.min(Duration::from_millis(500))) {
                 Ok(m) => {
+                    if m.get("method").and_then(|x| x.as_str()) == Some("textDocument/publishDiagnostics") {
+                        if let Ok(mut v) = self.diag_uris.lock() {
+                            if v.len() < 8 {
+                                v.push(m["params"]["uri"].as_str().unwrap_or("").to_string());
+                            }
+                        }
+                    }
                     if pred(&m) {
                         return m;
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if let Some(e) = self.reader_error.lock().ok().and_then(|g| g.clone()) {
-                        panic!("服务端读取线程已退出：{e}");
+                        panic!("服务端读取线程已退出：{e}\n{}", self.stderr_dump());
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => {
@@ -121,7 +167,7 @@ impl Client {
                         .ok()
                         .and_then(|g| g.clone())
                         .unwrap_or_else(|| "读线程结束（stdout 关闭）".to_string());
-                    panic!("服务端没有消息了：{reason}");
+                    panic!("服务端没有消息了：{reason}{}{}", self.diag_dump(), self.stderr_dump());
                 }
             }
         }
@@ -603,6 +649,7 @@ fn open_doc(c: &mut Client, uri: &str, text: &str) {
 }
 
 fn wait_diag(c: &mut Client, uri: &str) {
+    // 失败信息由 `Client::wait_for` 统一带上（含已收到的诊断 URI 与 stderr 末尾）。
     c.wait_for(|m| {
         m.get("method").and_then(|x| x.as_str()) == Some("textDocument/publishDiagnostics")
             && m["params"]["uri"].as_str() == Some(uri)
