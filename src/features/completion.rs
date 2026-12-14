@@ -78,7 +78,7 @@ fn collect(ctx: &Ctx, pos: Position) -> Vec<CompletionItem> {
     // 2) `FAMILY:` 之后：该项目 CSV/ERD 里该族的关键字（没有表就空着，不猜）
     if prev_char == Some(':') {
         let family_head = &before[..before.len().saturating_sub(1)].trim_end();
-        let family = crate::text::word_at(family_head, family_head.chars().count() as u32).unwrap_or("");
+        let family = crate::text::word_at(family_head, crate::text::utf16_len(family_head)).unwrap_or("");
         if let Some(entries) = ctx.host.keywords.entries(family) {
             for (name, idx) in entries.iter().take(MAX_KEYWORDS) {
                 if prefix_upper.is_empty() || name.to_ascii_uppercase().starts_with(&prefix_upper) {
@@ -135,10 +135,9 @@ fn collect(ctx: &Ctx, pos: Position) -> Vec<CompletionItem> {
 
 /// 项目级 `#DIM`（文件级声明 = 全局变量）：数量远小于函数，线性过即可。
 fn push_global_vars(ctx: &Ctx, out: &mut Vec<CompletionItem>, prefix_upper: &str, rank: &str) {
-    for name in ctx.index.global_names().take(MAX_VARS) {
-        if !name.starts_with(prefix_upper) {
-            continue;
-        }
+    // 先按前缀过滤再计上限：旧实现先 take(200) 再过滤，名字排在 200 之后的全局变量
+    // 永远补不出来（前缀越靠后越明显）。
+    for name in ctx.index.global_names().filter(|n| n.starts_with(prefix_upper)).take(MAX_VARS) {
         let detail = ctx
             .index
             .globals(&name.to_ascii_uppercase())

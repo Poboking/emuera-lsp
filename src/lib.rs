@@ -14,7 +14,6 @@
 
 pub mod analyze;
 pub mod doc;
-pub mod filecache;
 pub mod features;
 pub mod lang;
 pub mod server;

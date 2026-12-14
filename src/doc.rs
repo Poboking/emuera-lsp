@@ -1,10 +1,13 @@
 //! 文档状态 —— 客户端推来的文本与版本。
 //!
-//! 同步方式：`TextDocumentSyncKind::INCREMENTAL`（增量）。上一版用 FULL，等于每次按键把整篇
-//! 文档重新发一遍；在 2 万行的口上文件上这是纯带宽与分配浪费。
+//! 同步方式：`TextDocumentSyncKind::INCREMENTAL`（增量）。
 //!
-//! 行索引重建策略：单行内编辑（新增文本里没有 `\n`、被替换区间里也没有 `\n`）走快速路径，
+//! 行索引重建策略：单行内编辑（新增文本里没有换行、被替换区间里也没有换行）走快速路径，
 //! 只把其后各行起点整体平移；跨行编辑才重建索引。
+//!
+//! **文档表的键是归一键**（[crate::lang::index::canon]），`Document.uri` 保留客户端拼写：
+//! 后者用于 `publishDiagnostics`（客户端按自己的 URI 字符串匹配），前者用于任何查表。
+//! 两者混用的话，`file:///c%3A/…` 与 `file:///C:/…` 会被当成两个文档。
 
 use lsp_types::{TextDocumentContentChangeEvent, Url};
 use rustc_hash::FxHashMap;
@@ -14,11 +17,22 @@ use crate::text::LineIndex;
 /// 一个打开中的文档。
 #[derive(Clone, Debug)]
 pub struct Document {
+    /// 客户端发来的原样 URI（回包用）。
     pub uri: Url,
     pub version: i32,
     pub language_id: String,
     pub text: String,
     pub index: LineIndex,
+}
+
+/// 一批变更的应用结果（越界 range / 版本回退都要能看见，不再静默吞）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ApplyStats {
+    pub applied: usize,
+    /// 位置越界（客户端与本文档不同步）被丢掉的变更数
+    pub dropped: usize,
+    /// 版本号没有前进（客户端重发/乱序）
+    pub version_backwards: bool,
 }
 
 impl Document {
@@ -36,22 +50,34 @@ impl Document {
     }
 
     /// 应用一批变更（FULL 与 INCREMENTAL 都接受：无 range 的变更按全文替换处理）。
-    pub fn apply(&mut self, version: i32, changes: &[TextDocumentContentChangeEvent]) {
+    pub fn apply(&mut self, version: i32, changes: &[TextDocumentContentChangeEvent]) -> ApplyStats {
+        let mut stats = ApplyStats { version_backwards: version <= self.version, ..Default::default() };
         for ch in changes {
             match ch.range {
                 None => {
                     self.text = ch.text.clone();
                     self.index = LineIndex::new(&self.text);
+                    stats.applied += 1;
                 }
-                Some(range) => self.apply_one(range, &ch.text),
+                Some(range) => {
+                    if self.apply_one(range, &ch.text) {
+                        stats.applied += 1;
+                    } else {
+                        stats.dropped += 1;
+                    }
+                }
             }
         }
-        self.version = version;
+        // 版本号只前进：回退说明客户端与本文档不同步，保留大者以便缓存键与去抖判断不打架。
+        if version > self.version {
+            self.version = version;
+        }
+        stats
     }
 
-    fn apply_one(&mut self, range: lsp_types::Range, new_text: &str) {
-        let Some(start) = self.index.offset(&self.text, range.start) else { return };
-        let Some(end) = self.index.offset(&self.text, range.end) else { return };
+    fn apply_one(&mut self, range: lsp_types::Range, new_text: &str) -> bool {
+        let Some(start) = self.index.offset(&self.text, range.start) else { return false };
+        let Some(end) = self.index.offset(&self.text, range.end) else { return false };
         let (start, end) = if end < start { (end, start) } else { (start, end) };
         let removed = self.text[start as usize..end as usize].to_string();
 
@@ -63,35 +89,40 @@ impl Document {
             if delta != 0 {
                 self.index.shift_from(line + 1, delta);
             }
-            return;
+            return true;
         }
 
         self.text.replace_range(start as usize..end as usize, new_text);
         self.index = LineIndex::new(&self.text);
+        true
     }
 }
 
-/// 打开文档表。主循环独占（没有跨线程共享）。
+/// 打开文档表。主循环独占（没有跨线程共享）；键是归一键。
 #[derive(Default)]
 pub struct DocStore {
     docs: FxHashMap<Url, Document>,
 }
 
 impl DocStore {
+    fn key(uri: &Url) -> Url {
+        crate::lang::index::canon(uri)
+    }
+
     pub fn open(&mut self, doc: Document) {
-        self.docs.insert(doc.uri.clone(), doc);
+        self.docs.insert(Self::key(&doc.uri), doc);
     }
 
     pub fn get(&self, uri: &Url) -> Option<&Document> {
-        self.docs.get(uri)
+        self.docs.get(&Self::key(uri))
     }
 
     pub fn get_mut(&mut self, uri: &Url) -> Option<&mut Document> {
-        self.docs.get_mut(uri)
+        self.docs.get_mut(&Self::key(uri))
     }
 
     pub fn close(&mut self, uri: &Url) -> Option<Document> {
-        self.docs.remove(uri)
+        self.docs.remove(&Self::key(uri))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Document> {
@@ -131,11 +162,11 @@ mod tests {
             "erb".into(),
             "aaa\nbbb\nccc\n".to_string(),
         );
-        d.apply(2, &[change(1, 1, 1, 2, "XY")]);
+        let st = d.apply(2, &[change(1, 1, 1, 2, "XY")]);
+        assert_eq!(st, ApplyStats { applied: 1, dropped: 0, version_backwards: false });
         assert_eq!(d.text, "aaa\nbXYb\nccc\n");
         assert_eq!(d.line(1), Some("bXYb"));
         assert_eq!(d.line(2), Some("ccc"));
-        // 末行以换行结尾 ⇒ LineIndex 保留末尾空行（LSP 视野里那行真实存在）
         assert_eq!(d.line_count(), 4);
     }
 
@@ -155,7 +186,8 @@ mod tests {
 
     #[test]
     fn full_sync_without_range_replaces_document() {
-        let mut d = Document::new(Url::parse("file:///a.erb").unwrap(), 1, "erb".into(), "old".to_string());
+        let mut d =
+            Document::new(Url::parse("file:///a.erb").unwrap(), 1, "erb".into(), "old".to_string());
         d.apply(
             2,
             &[TextDocumentContentChangeEvent { range: None, range_length: None, text: "brand\nnew".into() }],
@@ -176,5 +208,43 @@ mod tests {
         assert_eq!(d.line(0), Some(""));
         assert_eq!(d.line(1), Some("bbbb"));
         assert_eq!(d.line(2), Some("cccc"));
+    }
+
+    #[test]
+    fn out_of_range_change_is_counted_not_silently_lost() {
+        let mut d = Document::new(Url::parse("file:///a.erb").unwrap(), 1, "erb".into(), "a\n".to_string());
+        let st = d.apply(2, &[change(99, 0, 99, 0, "X")]);
+        assert_eq!(st.dropped, 1);
+        assert_eq!(st.applied, 0);
+        assert_eq!(d.text, "a\n");
+    }
+
+    #[test]
+    fn version_never_goes_backwards() {
+        let mut d = Document::new(Url::parse("file:///a.erb").unwrap(), 5, "erb".into(), "a".to_string());
+        let st = d.apply(3, &[change(0, 0, 0, 1, "b")]);
+        assert!(st.version_backwards);
+        assert_eq!(d.version, 5);
+        assert_eq!(d.text, "b");
+    }
+
+    #[test]
+    fn doc_store_keys_are_normalized() {
+        let mut s = DocStore::default();
+        s.open(Document::new(
+            Url::parse("file:///c%3A/x/a.erb").unwrap(),
+            1,
+            "erb".into(),
+            "x".into(),
+        ));
+        assert!(
+            s.get(&Url::parse("file:///C:/x/a.erb").unwrap()).is_some(),
+            "两种拼写必须命中同一文档"
+        );
+        assert_eq!(s.len(), 1);
+        assert_eq!(
+            s.get(&Url::parse("file:///C:/x/a.erb").unwrap()).unwrap().uri.as_str(),
+            "file:///c%3A/x/a.erb"
+        );
     }
 }

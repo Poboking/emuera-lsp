@@ -86,17 +86,36 @@ emuera-lsp --doctor [根]     # 项目根 / 源文件数 / 装载耗时 / 宏表
 
 这些参数不会进入协议循环。正常使用由编辑器拉起，手动运行会等待 stdin。
 
+## 位置与缓存的不变量
+
+四条硬约定，改任何一层都要守住（单测/语料闸各钉一条）：
+
+1. **位置只有一个坐标系**。编译器给的是「逻辑行内容内的 offset」，它既不是物理列、也不是物理行
+   （行首空白会被剥掉；`{}` 连续块还会把多行拼成一条）。分析期一次性折成 **(物理行, UTF-16 列)**，
+   之后的诊断/符号/调用点/跳转/改名全都只搬折好的坐标。`FileAnalysis::unmapped_lines` 是这条
+   折算的「降级计数」，语料闸断言它为 0。
+2. **一个文件的位置只有一个来源**：当前文档 = 缓冲区，其它文件 = 索引（该文件最近一次分析）。
+   索引在 didOpen / didSave / 每次去抖诊断后都从缓冲区刷新，因此不会出现「索引行号 + 缓冲区文本」
+   混算 —— 那会让未保存编辑后的改名写坏文件。
+3. **索引键唯一**：所有 map 键都是归一 URI（Windows 盘符小写、`%3A` ↔ `:`）。回包用客户端拼写。
+4. **缓存键看内容，不看规模**：分析缓存与语义高亮的键是 `索引方法表代际 × 项目上下文代际`。
+   改名（集合变了、个数没变）会推进代际；改 `_Rename.csv` / `*.erh` / `emuera.config` 会重载
+   `LangHost` 并推进代际 —— 两者都不需要重启进程。
+
 ## 性能
 
-在本机 release 构建、5,089 个文件的真实项目上：
+在本机 release 构建、4,517 个 ERB 的真实项目上（游戏根下另有 570 份 readme/教程/历史补丁副本，
+**不进索引** —— Emuera 装载器只读 `ERB/`）：
 
 | 项目 | 读数 |
 |---|---|
 | 项目上下文装载（宏表、改名表、关键字表） | 120–448 ms，一次性 |
 | 全项目符号索引 | 2.2–5.0 s，后台线程，期间编辑器可用 |
-| 单文件分析 | 472 行约 0.2 ms；52,709 行 / 2.3 MB 约 41 ms |
+| 单文件变更（watched files 增量） | 只重扫该文件；改 `*.erh` / `*.csv` 才全量重建（约 3.3 s） |
+| 单文件分析 | 472 行约 0.2 ms；52,709 行 / 2.3 MB 约 41–80 ms |
 | 补全 / 悬停 | 4 ms（698 项） / 微秒级 |
 | 语义高亮 | 52k 行全文 130–190 ms（缓存后 60–120 ms）；可见区 100 行 1–3 ms |
+| code lens（126 个函数） | 约 10 ms（引用走倒排表；旧实现 1.48 s） |
 | 常驻内存 | 约 300 MB |
 
 ## 开发
@@ -104,8 +123,8 @@ emuera-lsp --doctor [根]     # 项目根 / 源文件数 / 装载耗时 / 宏表
 ```bash
 cargo test -p emuera-lsp                                        # 单测 + 线协议
 cargo test -p erbcc-lang -- --skip erbcc_version_reads_from_core_vm_source
-ERATW_GAMEDIR=<游戏根> cargo test -p emuera-lsp --test corpus   # 真语料零诊断闸
-python tests/audit.py target/release/emuera-lsp <游戏根>         # 真语料 31 项操作审计
+ERATW_GAMEDIR=<游戏根> cargo test -p emuera-lsp --test corpus   # 真语料双闸：0 诊断 + 位置模型不降级
+python tests/audit.py target/release/emuera-lsp <游戏根>         # 真语料 32 项操作审计
 ```
 
 `crates/erbcc-lang` 是从 `eratw-android-port` 的 `tools/erbcc-rs` 逐字节抽取的语言前端，不要手改：

@@ -20,7 +20,7 @@ pub fn hover(ctx: &Ctx, pos: Position) -> Option<Hover> {
     let range = crate::text::range_in_line(line, pos.line, span.0, span.1);
 
     // 1) 本文件的 #DIM 变量
-    if let Some(d) = ctx.analysis.variables().find(|d| d.name == word) {
+    if let Some(d) = ctx.analysis.variables().find(|d| d.name.eq_ignore_ascii_case(word)) {
         return Some(hover_md(
             format!(
                 "**局部变量** `{}`\n\n`#DIM` 声明于第 {} 行",
@@ -151,7 +151,8 @@ fn family_before(line: &str, word_start: usize) -> Option<String> {
         return None;
     }
     let head = head[..head.len() - 1].trim_end();
-    Some(word_at(head, head.chars().count() as u32)?.to_ascii_uppercase())
+    // 列口径必须是 UTF-16 code unit（旧实现用 chars().count()，含 emoji 时会取错词）。
+    Some(word_at(head, crate::text::utf16_len(head))?.to_ascii_uppercase())
 }
 
 fn hover_md(value: String, range: lsp_types::Range) -> Hover {

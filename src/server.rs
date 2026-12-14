@@ -58,11 +58,19 @@ enum Event {
 /// 光标移动、滚动、主题切换时反复请求 `semanticTokens/full`（结果集与上一次完全相同）。
 struct TokenCache {
     version: i32,
+    /// 语义代际（索引方法表 + 项目上下文）。内容一变就换键 ——
+    /// 旧实现用 `(files, definitions)` 两个计数，改名/换实现在计数不变时返回陈旧着色。
     epoch: u64,
-    index_sig: (usize, usize),
     /// 给客户端回传的 `result_id`（delta 请求会带回来）
     id: String,
     data: Arc<Vec<lsp_types::SemanticToken>>,
+}
+
+/// 服务端阶段（协议严格性：shutdown 之后只接受 exit）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Running,
+    Shutdown,
 }
 
 struct World {
@@ -87,6 +95,10 @@ struct World {
     code_lens: bool,
     /// 索引进度令牌（`window/workDoneProgress/create` 之后用它发 `$/progress`）
     progress_token: Option<String>,
+    /// 阶段：shutdown 之后请求一律 InvalidRequest
+    phase: Phase,
+    /// 索引重建期间又收到变更：结束后必须再扫一遍（旧实现直接丢弃那次变更）
+    reindex_pending: bool,
 }
 
 /// 入口：跑 stdio 服务直到 `exit`。
@@ -150,6 +162,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         client_name,
         code_lens,
         progress_token: progress_ok.then(|| PROGRESS_TOKEN.to_string()),
+        phase: Phase::Running,
+        reindex_pending: false,
     };
 
     if let Some(r) = &root {
@@ -245,9 +259,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         &world.sender,
                         &tok,
                         WorkDoneProgress::End(WorkDoneProgressEnd {
-                            message: Some(format!("{} 文件 · {} 条定义", stats.files, stats.definitions)),
+                            message: Some(format!(
+                                "{} 文件 · {} 条定义 · {} 个调用点",
+                                stats.files, stats.definitions, stats.calls
+                            )),
                         }),
                     );
+                }
+                // 重建期间被合并掉的请求在这里补跑。
+                if world.reindex_pending {
+                    world.reindex_pending = false;
+                    if let Some(root) = world.root.clone() {
+                        rebuild_index(&mut world, root);
+                    }
                 }
                 log_message(
                     &world.sender,
@@ -273,6 +297,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     drop(world.sender);
     io_threads.join()?;
     Ok(())
+}
+
+/// 语义代际：索引方法表内容 + 项目上下文。所有「依赖其它文件的分析结果」的缓存都用它当键。
+fn semantic_epoch(index_epoch: u64, host_generation: u64) -> u64 {
+    index_epoch.wrapping_mul(1_000_003).wrapping_add(host_generation)
 }
 
 fn capabilities(code_lens: bool) -> ServerCapabilities {
@@ -446,7 +475,27 @@ fn handle_message(world: &mut World, msg: Message) -> bool {
         Message::Request(req) => {
             if req.method == "shutdown" {
                 respond(world, req.id, serde_json::Value::Null);
-                world.shutdown = false; // 真退出由 exit 通知决定
+                // 真退出由 exit 通知决定；但 shutdown 之后一切请求都必须 InvalidRequest。
+                world.phase = Phase::Shutdown;
+                return true;
+            }
+            if world.phase == Phase::Shutdown {
+                respond_err(
+                    world,
+                    req.id,
+                    ErrorCode::InvalidRequest as i32,
+                    "服务已 shutdown，只接受 exit".into(),
+                );
+                return true;
+            }
+            // 二次 initialize 是非法序列（第一次已被 initialize_start 消费）。
+            if req.method == "initialize" {
+                respond_err(
+                    world,
+                    req.id,
+                    ErrorCode::InvalidRequest as i32,
+                    "initialize 已调用过".into(),
+                );
                 return true;
             }
             handle_request(world, req);
@@ -534,9 +583,15 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
         }
         "textDocument/rename" => {
             let p: RenameParams = parse(params)?;
-            with_ctx(world, &p.text_document_position.text_document.uri, |ctx| {
-                nav::rename(ctx, p.text_document_position.position, &p.new_name)
-            })
+            let (doc, analysis) = snapshot(world, &p.text_document_position.text_document.uri)?;
+            let index = world.index.read().unwrap();
+            let ctx = Ctx::new(&world.host, &index, &doc, &analysis);
+            match nav::rename(&ctx, p.text_document_position.position, &p.new_name) {
+                Ok(edit) => to_value(edit),
+                // 拒绝理由要能被用户看见（VSCode 弹错误）。
+                // 旧实现回 null：弹了输入框、回车、什么都没发生、也没有解释。
+                Err(msg) => Err((ErrorCode::InvalidRequest as i32, msg)),
+            }
         }
         "textDocument/documentSymbol" => {
             let p: DocumentSymbolParams = parse(params)?;
@@ -587,13 +642,12 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
             let p: SemanticTokensParams = parse(params)?;
             let uri = p.text_document.uri.clone();
             let (doc, analysis) = snapshot(world, &uri)?;
-            let epoch = crate::lang::host_epoch(&world.host);
             let index = world.index.read().unwrap();
-            let stats = index.stats();
-            let sig = (stats.files, stats.definitions);
-            let id = format!("{}:{}:{}:{}", doc.version, epoch, sig.0, sig.1);
-            if let Some(e) = world.tokens.get(&uri) {
-                if e.version == doc.version && e.epoch == epoch && e.index_sig == sig {
+            let epoch = semantic_epoch(index.epoch(), world.host.generation);
+            let id = format!("{}:{}", doc.version, epoch);
+            let key = crate::lang::index::canon(&uri);
+            if let Some(e) = world.tokens.get(&key) {
+                if e.version == doc.version && e.epoch == epoch {
                     let data = (*e.data).clone();
                     let id = e.id.clone();
                     drop(index);
@@ -607,11 +661,10 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
             let tokens = semantic::full_with_id(&ctx, id.clone());
             drop(index);
             world.tokens.insert(
-                uri,
+                key,
                 TokenCache {
                     version: doc.version,
                     epoch,
-                    index_sig: sig,
                     id: id.clone(),
                     data: Arc::new(tokens.data.clone()),
                 },
@@ -623,18 +676,13 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
             let uri = p.text_document.uri.clone();
             let prev = p.previous_result_id.clone();
             let (doc, analysis) = snapshot(world, &uri)?;
-            let epoch = crate::lang::host_epoch(&world.host);
             let index = world.index.read().unwrap();
-            let stats = index.stats();
-            let sig = (stats.files, stats.definitions);
+            let epoch = semantic_epoch(index.epoch(), world.host.generation);
+            let key = crate::lang::index::canon(&uri);
 
             // 命中缓存且客户端手里的 result_id 就是它 ⇒ 整篇一模一样，回空 edits（省一个数量级带宽）。
-            if let Some(e) = world.tokens.get(&uri) {
-                if e.version == doc.version
-                    && e.epoch == epoch
-                    && e.index_sig == sig
-                    && e.id == prev
-                {
+            if let Some(e) = world.tokens.get(&key) {
+                if e.version == doc.version && e.epoch == epoch && e.id == prev {
                     let id = e.id.clone();
                     drop(index);
                     return to_value(SemanticTokensFullDeltaResult::TokensDelta(SemanticTokensDelta {
@@ -644,16 +692,15 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
                 }
             }
             // 否则回整篇（协议允许 delta 请求返回 full 结果），并刷新缓存。
-            let id = format!("{}:{}:{}:{}", doc.version, epoch, sig.0, sig.1);
+            let id = format!("{}:{}", doc.version, epoch);
             let ctx = Ctx::new(&world.host, &index, &doc, &analysis);
             let tokens = semantic::full_with_id(&ctx, id.clone());
             drop(index);
             world.tokens.insert(
-                uri,
+                key,
                 TokenCache {
                     version: doc.version,
                     epoch,
-                    index_sig: sig,
                     id,
                     data: Arc::new(tokens.data.clone()),
                 },
@@ -778,7 +825,23 @@ fn snapshot(world: &mut World, uri: &Url) -> Result<(Document, Arc<FileAnalysis>
     Ok((doc, analysis))
 }
 
+/// 通知也走 catch_unwind。
+///
+/// 为什么必须：请求路径有兜底、通知路径没有 —— 而通知才是热路径（每次按键一条 didChange）。
+/// 一旦 didChange 里 panic，整个服务进程直接退出，编辑器只剩「语言服务已崩溃」。
 fn handle_notification(world: &mut World, note: Notification) {
+    let method = note.method.clone();
+    let res = std::panic::catch_unwind(AssertUnwindSafe(|| dispatch_notification(world, note)));
+    if res.is_err() {
+        log_message(
+            &world.sender,
+            lsp_types::MessageType::ERROR,
+            &format!("{method} panic（本条通知已丢弃，服务继续运行）"),
+        );
+    }
+}
+
+fn dispatch_notification(world: &mut World, note: Notification) {
     match note.method.as_str() {
         "textDocument/didOpen" => {
             if let Ok(p) = serde_json::from_value::<DidOpenTextDocumentParams>(note.params) {
@@ -790,6 +853,8 @@ fn handle_notification(world: &mut World, note: Notification) {
                 );
                 world.cache.invalidate(&doc.uri);
                 world.docs.open(doc.clone());
+                // 索引以**缓冲区**为准：打开即并入，别的文件查引用/改名不会看到磁盘旧位置。
+                refresh_index_for(world, &doc);
                 world.dirty.insert(doc.uri);
                 world.diag_due = Some(Instant::now());
             }
@@ -798,7 +863,18 @@ fn handle_notification(world: &mut World, note: Notification) {
             if let Ok(p) = serde_json::from_value::<DidChangeTextDocumentParams>(note.params) {
                 let uri = p.text_document.uri.clone();
                 if let Some(doc) = world.docs.get_mut(&uri) {
-                    doc.apply(p.text_document.version, &p.content_changes);
+                    let stats = doc.apply(p.text_document.version, &p.content_changes);
+                    if stats.dropped > 0 || stats.version_backwards {
+                        log_message(
+                            &world.sender,
+                            lsp_types::MessageType::WARNING,
+                            &format!(
+                                "didChange 与文档状态不同步：丢弃 {} 条越界变更{}",
+                                stats.dropped,
+                                if stats.version_backwards { "，版本号未前进" } else { "" }
+                            ),
+                        );
+                    }
                     world.cache.invalidate(&uri);
                     world.dirty.insert(uri);
                     world.diag_due = Some(Instant::now() + world.debounce);
@@ -810,11 +886,7 @@ fn handle_notification(world: &mut World, note: Notification) {
                 let uri = p.text_document.uri;
                 // 保存后索引里的调用点会变：把这个文件重新并入索引（不重建全项目）。
                 if let Some(doc) = world.docs.get(&uri).cloned() {
-                    let analysis = {
-                        let index = world.index.read().unwrap();
-                        world.cache.get_or_analyze(&world.host, &index, &doc)
-                    };
-                    world.index.write().unwrap().upsert(uri.clone(), &analysis);
+                    refresh_index_for(world, &doc);
                 }
             }
         }
@@ -829,12 +901,43 @@ fn handle_notification(world: &mut World, note: Notification) {
             }
         }
         "workspace/didChangeWatchedFiles" => {
-            // 索引里已失效的文件就地重扫：先移除，再按需重建（低频事件，直接重建最省心）。
-            if let Some(root) = world.root.clone() {
-                log_message(&world.sender, lsp_types::MessageType::INFO, "文件变更：重建索引");
-                let (tx, _rx) = unbounded::<Event>();
-                let _ = tx;
-                rebuild_index(world, root);
+            // 分两类处理：
+            // - 改了「项目上下文」（CSV / *.erh / emuera.config）⇒ 重载 host + 全量重建；
+            // - 改了普通 ERB/ERH ⇒ 只重扫那几个文件（旧实现一律全量重建：4,517 文件 3.28 s，
+            //   而扩展把 **/*.{erb,erh,erd,csv} 都挂在 watcher 上，等于每次保存都全量重来）。
+            let Some(root) = world.root.clone() else { return };
+            let params: Option<lsp_types::DidChangeWatchedFilesParams> =
+                serde_json::from_value(note.params.clone()).ok();
+            let mut need_full = false;
+            let mut single: Vec<(Url, u32)> = Vec::new();
+            for c in params.iter().flat_map(|p| p.changes.iter()) {
+                let ctx_file = c
+                    .uri
+                    .to_file_path()
+                    .ok()
+                    .map(|p| {
+                        let n = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        n.ends_with(".erh") || n.ends_with(".csv") || n == "emuera.config"
+                    })
+                    .unwrap_or(false);
+                if ctx_file {
+                    need_full = true;
+                    break;
+                }
+                let typ = if c.typ == lsp_types::FileChangeType::DELETED { 3 } else { 2 };
+                single.push((c.uri.clone(), typ));
+            }
+            if need_full {
+                log_message(&world.sender, lsp_types::MessageType::INFO, "项目上下文变更：重载配置并重建索引");
+                reload_context(world, root);
+            } else {
+                for (uri, typ) in single {
+                    apply_watched_file(world, &uri, typ);
+                }
             }
         }
         "workspace/didChangeWatchedFiles_changed" => {}
@@ -858,8 +961,61 @@ fn handle_notification(world: &mut World, note: Notification) {
     }
 }
 
+/// 用缓冲区内容刷新该文件在索引里的投影。
+///
+/// 这是「索引位置」与「缓冲区文本」不脱钩的唯一办法：打开、保存、以及每次去抖诊断都会走这里。
+fn refresh_index_for(world: &mut World, doc: &Document) {
+    let analysis = {
+        let index = world.index.read().unwrap();
+        world.cache.get_or_analyze(&world.host, &index, doc)
+    };
+    world.index.write().unwrap().upsert(doc.uri.clone(), &analysis);
+}
+
+/// 单个被监视文件的变化：已删除 ⇒ 从索引摘掉；否则重读磁盘并只更新这一个文件。
+///
+/// 打开中的文档以缓冲区为准（磁盘变化不覆盖用户的未保存内容）。
+fn apply_watched_file(world: &mut World, uri: &Url, typ: u32) {
+    let key = crate::lang::index::canon(uri);
+    if typ == 3 {
+        world.index.write().unwrap().remove(&key);
+        return;
+    }
+    if world.docs.get(uri).is_some() {
+        return;
+    }
+    let Ok(path) = uri.to_file_path() else { return };
+    let Ok(bytes) = std::fs::read(&path) else { return };
+    let text = erbcc_lang::logical::decode_bytes(&bytes);
+    let doc = Document::new(key, 0, "erb".into(), text);
+    refresh_index_for(world, &doc);
+}
+
+/// 项目上下文（CSV / *.erh / emuera.config）变了：**重载 LangHost** 再全量重建。
+///
+/// 旧实现只重建索引、复用旧 host —— 改名表、宏表、词法开关改了等于没改，且代际不变使所有缓存继续命中。
+fn reload_context(world: &mut World, root: PathBuf) {
+    let generation = world.host.generation.wrapping_add(1);
+    world.host = Arc::new(LangHost::with_project_at(&root, generation));
+    world.cache.clear();
+    world.tokens.clear();
+    let open: Vec<Url> = world.docs.iter().map(|d| d.uri.clone()).collect();
+    for uri in open {
+        world.dirty.insert(uri);
+    }
+    world.diag_due = Some(Instant::now());
+    log_message(
+        &world.sender,
+        lsp_types::MessageType::INFO,
+        &format!("项目上下文已重载（第 {generation} 代）"),
+    );
+    rebuild_index(world, root);
+}
+
 fn rebuild_index(world: &mut World, root: PathBuf) {
     if world.index_inflight {
+        // 旧实现直接 return：重建期间到达的变更被永久丢弃（那次保存再也不进索引）。
+        world.reindex_pending = true;
         return;
     }
     world.index_inflight = true;
@@ -888,6 +1044,9 @@ fn flush_diagnostics(world: &mut World) {
             let index = world.index.read().unwrap();
             world.cache.get_or_analyze(&world.host, &index, &doc)
         };
+        // 回灌索引：让「引用/改名/跳转」看到的是缓冲区里的最新位置，
+        // 而不是上一次保存时的旧行号（旧实现跨文件编辑会因此错位）。
+        world.index.write().unwrap().upsert(uri.clone(), &analysis);
         let diags = diagnostics_of(&doc, &analysis);
         publish_diagnostics(world, uri, diags);
     }

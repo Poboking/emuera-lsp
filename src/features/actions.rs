@@ -125,12 +125,13 @@ fn nearest_name(ctx: &Ctx, target: &str) -> Option<String> {
 fn rename_all(ctx: &Ctx, from: &str, to: &str) -> Option<Vec<TextEdit>> {
     let mut edits = Vec::new();
     for c in ctx.analysis.calls.iter().filter(|c| c.name.eq_ignore_ascii_case(from)) {
-        if let Some(line) = ctx.doc.line(c.line) {
-            edits.push(TextEdit {
-                range: crate::text::range_in_line(line, c.line, c.start, c.end),
-                new_text: to.to_string(),
-            });
-        }
+        edits.push(TextEdit {
+            range: lsp_types::Range {
+                start: lsp_types::Position { line: c.line, character: c.col },
+                end: lsp_types::Position { line: c.line, character: c.end_col.max(c.col) },
+            },
+            new_text: to.to_string(),
+        });
     }
     if edits.is_empty() {
         None

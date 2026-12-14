@@ -453,3 +453,203 @@ fn incremental_change_replaces_diagnostics() {
     let list = second["params"]["diagnostics"].as_array().cloned().unwrap_or_default();
     assert!(list.is_empty(), "闭合后应无诊断：{list:?}");
 }
+
+// ---------------------------------------------------------------------------
+// 本轮修复的回归钉子（每条对应一个已确认 bug）
+// ---------------------------------------------------------------------------
+
+/// 造一个最小项目根（ERB/ + emuera.config），写入若干 ERB。
+fn make_project(tag: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let root = temp_root(tag);
+    let erb = root.join("ERB");
+    std::fs::create_dir_all(&erb).expect("mk erb");
+    std::fs::write(root.join("emuera.config"), "").expect("write config");
+    for (name, body) in files {
+        std::fs::write(erb.join(name), body).expect("write erb");
+    }
+    root
+}
+
+fn open_doc(c: &mut Client, uri: &str, text: &str) {
+    c.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "erb", "version": 1, "text": text}}),
+    );
+    wait_diag(c, uri);
+}
+
+fn wait_diag(c: &mut Client, uri: &str) {
+    c.wait_for(|m| {
+        m.get("method").and_then(|x| x.as_str()) == Some("textDocument/publishDiagnostics")
+            && m["params"]["uri"].as_str() == Some(uri)
+    });
+}
+
+/// BUG-24：未保存编辑后 rename 只能给缓冲区位置，绝不能带出旧行号（否则写坏文件）
+#[test]
+fn rename_after_unsaved_edit_never_uses_stale_lines() {
+    let src = "@TARGET\nRETURN\n@USER\nCALL TARGET\nRETURN\n";
+    let root = make_project("dirty-rename", &[("a.ERB", src)]);
+    let mut c = Client::spawn();
+    let uri = file_uri(&root, "ERB/a.ERB");
+    c.initialize(Some(uri.clone()));
+    open_doc(&mut c, &uri, src);
+    // 顶部插 3 行（不保存）：@TARGET 现在在第 3 行、CALL 在第 6 行
+    c.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+            "text": "PRINTL A\nPRINTL B\nPRINTL C\n"
+        }]}),
+    );
+    let resp = c.request(
+        "textDocument/rename",
+        json!({"textDocument": {"uri": uri}, "position": {"line": 3, "character": 2}, "newName": "TARGET2"}),
+    );
+    let changes = resp["result"]["changes"].as_object().expect("changes");
+    let mut lines: Vec<u64> = Vec::new();
+    for edits in changes.values() {
+        for e in edits.as_array().expect("edits") {
+            lines.push(e["range"]["start"]["line"].as_u64().unwrap());
+        }
+    }
+    assert!(lines.iter().all(|l| *l >= 3), "出现旧行号的编辑（会写坏文件）：{lines:?}");
+    assert!(lines.contains(&3) && lines.contains(&6), "定义与调用都要改：{lines:?}");
+}
+
+/// BUG-1：客户端 URI 拼写（小写盘符 + %3A）与索引内部拼写必须命中同一条记录，回包用客户端拼写
+#[test]
+fn vscode_style_uri_shares_one_index_entry() {
+    let root = make_project("uri", &[("b.ERB", "@MYFUNC\nRETURN\n")]);
+    let plain = file_uri(&root, "ERB/b.ERB");
+    let rest = plain.strip_prefix("file:///").expect("file uri");
+    let mut chars = rest.chars();
+    let drive = chars.next().unwrap().to_ascii_lowercase();
+    let tail: String = chars.collect();
+    let vscode = format!("file:///{}{}", drive, tail.replacen(':', "%3A", 1));
+    let mut c = Client::spawn();
+    c.initialize(Some(plain));
+    open_doc(&mut c, &vscode, "@MYFUNC\nRETURN\n");
+    c.notify("textDocument/didSave", json!({"textDocument": {"uri": vscode}}));
+    let resp = c.request("workspace/symbol", json!({"query": "MYFUNC"}));
+    let items = resp["result"].as_array().cloned().unwrap_or_default();
+    assert_eq!(items.len(), 1, "同一文件只能有一条符号：{items:?}");
+    assert_eq!(items[0]["location"]["uri"].as_str(), Some(vscode.as_str()), "回包要用客户端拼写");
+}
+
+/// BUG-2/5：跨文件改名（元素个数不变）之后，另一个已打开文件的诊断必须重算
+#[test]
+fn cross_file_rename_invalidates_other_open_documents() {
+    let a_src = "MYFUNC 1\n";
+    let b_src = "#FUNCTION MYFUNC(a)\n@MYFUNC(a)\nRETURN a\n";
+    let root = make_project("xfile", &[("a.ERB", a_src), ("b.ERB", b_src)]);
+    let mut c = Client::spawn();
+    let a = file_uri(&root, "ERB/a.ERB");
+    let b = file_uri(&root, "ERB/b.ERB");
+    c.initialize(Some(a.clone()));
+    open_doc(&mut c, &a, a_src);
+    open_doc(&mut c, &b, b_src);
+    // 打开 a 时是干净的（MYFUNC 是已知 #FUNCTION）
+    let first = c.request("textDocument/diagnostic", json!({"textDocument": {"uri": a}}));
+    assert_eq!(first["result"]["items"].as_array().map(|v| v.len()), Some(0), "{first}");
+    // 把 b 的函数改名后保存（方法表元素个数不变）
+    c.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": b, "version": 2},
+               "contentChanges": [{"text": "#FUNCTION OTHERQ(a)\n@OTHERQ(a)\nRETURN a\n"}]}),
+    );
+    c.notify("textDocument/didSave", json!({"textDocument": {"uri": b}}));
+    let after = c.request("textDocument/diagnostic", json!({"textDocument": {"uri": a}}));
+    let items = after["result"]["items"].as_array().cloned().unwrap_or_default();
+    assert!(!items.is_empty(), "改名后 a.ERB 的 MYFUNC 已不存在，诊断必须重算：{after}");
+}
+
+/// BUG-7/25：workspace/symbol 必须按名字升序（截断发生在排序之后）
+#[test]
+fn workspace_symbol_is_sorted() {
+    let src = "@CCC\nRETURN\n@AAA\nRETURN\n@BBB\nRETURN\n";
+    let root = make_project("wsym", &[("s.ERB", src)]);
+    let mut c = Client::spawn();
+    let uri = file_uri(&root, "ERB/s.ERB");
+    c.initialize(Some(uri.clone()));
+    open_doc(&mut c, &uri, src);
+    let resp = c.request("workspace/symbol", json!({"query": ""}));
+    let names: Vec<String> = resp["result"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(names, vec!["AAA", "BBB", "CCC"], "必须升序：{names:?}");
+}
+
+/// BUG-12：prepareRename 对无处可改的符号必须拒绝；rename 撞名必须回错误而不是静默
+#[test]
+fn rename_refuses_unrenamable_and_reports_collision() {
+    let src = "@FOO\nRETURN\n@BAR\nRETURN\nPRINTL 1\n";
+    let root = make_project("rename", &[("r.ERB", src)]);
+    let mut c = Client::spawn();
+    let uri = file_uri(&root, "r.ERB");
+    c.initialize(Some(uri.clone()));
+    open_doc(&mut c, &uri, src);
+    let prep = c.request(
+        "textDocument/prepareRename",
+        json!({"textDocument": {"uri": uri}, "position": {"line": 4, "character": 2}}),
+    );
+    assert!(prep["result"].is_null(), "内建指令不该允许改名：{prep}");
+    let clash = c.request(
+        "textDocument/rename",
+        json!({"textDocument": {"uri": uri}, "position": {"line": 0, "character": 2}, "newName": "BAR"}),
+    );
+    assert!(clash["error"].is_object(), "撞名必须回错误：{clash}");
+}
+
+/// BUG-14：shutdown 之后的请求必须是 InvalidRequest
+#[test]
+fn requests_after_shutdown_are_invalid() {
+    let mut c = Client::spawn();
+    c.initialize(None);
+    let r = c.request("shutdown", json!(null));
+    assert!(r["error"].is_null(), "shutdown 本身要成功：{r}");
+    let after = c.request(
+        "textDocument/hover",
+        json!({"textDocument": {"uri": "file:///nope.erb"}, "position": {"line": 0, "character": 0}}),
+    );
+    assert_eq!(after["error"]["code"].as_i64(), Some(-32600), "{after}");
+}
+
+/// BUG-24（跨文件面）：别的文件按缓冲区刷新索引后，跳转必须跟着缓冲区走
+#[test]
+fn cross_file_goto_follows_buffer_after_unsaved_edit() {
+    let a_src = "@G\nRETURN\n";
+    let b_src = "@U\nCALL G\nRETURN\n";
+    let root = make_project("gotobuf", &[("a.ERB", a_src), ("b.ERB", b_src)]);
+    let mut c = Client::spawn();
+    let a = file_uri(&root, "ERB/a.ERB");
+    let b = file_uri(&root, "ERB/b.ERB");
+    c.initialize(Some(a.clone()));
+    open_doc(&mut c, &a, a_src);
+    open_doc(&mut c, &b, b_src);
+    c.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": a, "version": 2}, "contentChanges": [{
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+            "text": "PRINTL 1\nPRINTL 2\nPRINTL 3\n"
+        }]}),
+    );
+    // 等去抖诊断跑完（索引随之从缓冲区刷新）
+    wait_diag(&mut c, &a);
+    std::thread::sleep(Duration::from_millis(300));
+    let resp = c.request(
+        "textDocument/definition",
+        json!({"textDocument": {"uri": b}, "position": {"line": 1, "character": 6}}),
+    );
+    let line = resp["result"]
+        .as_array()
+        .and_then(|a| a.first())
+        .map(|l| l["targetRange"]["start"]["line"].as_u64().unwrap_or(999))
+        .unwrap_or(999);
+    assert_eq!(line, 3, "必须跳到缓冲区里的第 3 行（磁盘是第 0 行）：{resp}");
+}
+

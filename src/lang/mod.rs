@@ -30,22 +30,37 @@ pub use config::ProjectConfig;
 pub struct LangHost {
     pub project: ProjectConfig,
     pub keywords: keywords::KeywordIndex,
+    /// 项目上下文的代际：每次从磁盘重载（改 `_Rename.csv` / `*.erh` / `emuera.config`）就 +1。
+    ///
+    /// 它与 `SymbolIndex::epoch()` 一起构成**分析缓存与语义高亮的唯一合法性判据**：
+    /// 旧实现拿「项目根路径长度」当哈希（`host_epoch`），既与内容无关、也永远不变，
+    /// 于是配置改了、宏表改了，所有缓存照样命中。
+    pub generation: u64,
 }
 
 impl LangHost {
     /// 无项目上下文（单文件打开、工作区没给根）：词表可用，配置取出厂值。
     pub fn without_project() -> Self {
-        Self { project: ProjectConfig::empty(), keywords: keywords::KeywordIndex::empty() }
+        Self {
+            project: ProjectConfig::empty(),
+            keywords: keywords::KeywordIndex::empty(),
+            generation: 0,
+        }
     }
 
-    /// 以游戏根装载项目上下文。
+    /// 以游戏根装载项目上下文（首代）。
     pub fn with_project(root: &std::path::Path) -> Self {
+        Self::with_project_at(root, 1)
+    }
+
+    /// 以游戏根装载项目上下文，并指定代际（重载时用 `旧代 + 1`）。
+    pub fn with_project_at(root: &std::path::Path, generation: u64) -> Self {
         let project = ProjectConfig::load(root);
         let mut keywords = keywords::KeywordIndex::load(&root.join("CSV"));
         // ERD 用户变量关键字表（`#DIM` 数组的 `NAME@dim` 名表）：语料里确有 `.erd`，
         // 不装的话 `MY_TABLE:甲` 这类下标在补全里永远给不出来。
         keywords.load_erd(&root.join("ERB"), &root.join("CSV"));
-        Self { project, keywords }
+        Self { project, keywords, generation }
     }
 
     /// 词法器（配置含 `emuera.config` 开关与 ERH 宏表）。
@@ -152,13 +167,6 @@ pub fn map_col_to_original(spans: &[RenameSpan], new_col: usize) -> usize {
     (new_col as isize - delta).max(0) as usize
 }
 
-/// 语义层版本：词表与项目配置的整体代数。索引/缓存拿它判失效。
-pub fn host_epoch(host: &LangHost) -> u64 {
-    // 项目根路径 + 改名表长度 + 宏数量足够区分「同一进程内换了项目/改了配置」。
-    let root = host.project.root.as_ref().map(|p| p.to_string_lossy().len()).unwrap_or(0) as u64;
-    root * 1_000_003 + host.project.rename.len() as u64 * 31 + host.project.macros.len() as u64
-}
-
 /// 内建函数名是否是「已落地」能力（未落地的 placeholder 不进补全候选）。
 pub fn is_placeholder(name: &str) -> bool {
     tables::builtins().get(name).map(|r| r.placeholder).unwrap_or(false)
@@ -179,7 +187,7 @@ mod tests {
             project.rename.push((format!("[[{name}]]"), value.to_string()));
             project.rename_map.insert(name.to_string(), value.to_string());
         }
-        LangHost { project, keywords: keywords::KeywordIndex::empty() }
+        LangHost { project, keywords: keywords::KeywordIndex::empty(), generation: 1 }
     }
 
     #[test]

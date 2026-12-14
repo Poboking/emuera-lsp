@@ -1,11 +1,13 @@
-//! 按文件的分析缓存 —— 版本号 + 项目代数双键，命中即零重算。
+//! 按文件的分析缓存 —— 键 = 文档版本 + **语义代际**。
 //!
-//! 为什么要缓存：一次 `completion` / `hover` / `semanticTokens` 都想要同一份 `FileAnalysis`。
-//! 没有缓存时每个请求都重跑一遍逻辑行读取 + 语句解析（本机 ≈1.8 ms/文件，看着不贵，但按键
-//! 时每个请求都要重来一次纯属浪费）。
+//! 为什么要缓存：一次 completion / hover / semanticTokens 都想要同一份 FileAnalysis。
+//! 没有缓存时每个请求都重跑一遍逻辑行读取 + 语句解析。
 //!
-//! 为什么键里带「项目代数」：`#FUNCTION` 名集合是项目级的，别的文件一改，本文件的语句解析
-//! 口径就可能变（用户方法表变了）。代数一变，全表失效。
+//! 为什么键里必须带「语义代际」而不是「用户方法表规模」：`#FUNCTION` 名集合是项目级的，
+//! 别的文件一改，本文件的语句解析口径就可能变。旧实现用 `user_methods().len()` 当键 —— 改名
+//! （`{MYFUNC}` → `{OTHERQ}`）元素个数不变，于是**别的文件永远拿旧分析**：诊断与着色停在
+//! 改名之前，直到该文件自己被动过一次。代际由 `SymbolIndex::epoch()`（方法表内容变化才 +1）与
+//! `LangHost::generation`（配置/宏表重载 +1）合成，是内容级判据，不是规模级。
 
 use std::sync::Arc;
 
@@ -20,7 +22,6 @@ use crate::lang::LangHost;
 struct Entry {
     version: i32,
     epoch: u64,
-    methods: usize,
     analysis: Arc<FileAnalysis>,
 }
 
@@ -30,43 +31,42 @@ pub struct AnalysisCache {
 }
 
 impl AnalysisCache {
-    /// 取（必要时算）某文档的分析。命中条件：同一版本 + 同一项目代数 + 同一用户方法表规模。
+    /// 语义代际：索引方法表 + 项目上下文，两者任一变化都必须让全部文件失效。
+    fn epoch_of(host: &LangHost, index: &SymbolIndex) -> u64 {
+        index.epoch().wrapping_mul(1_000_003).wrapping_add(host.generation)
+    }
+
+    /// 取（必要时算）某文档的分析。
     pub fn get_or_analyze(
         &mut self,
         host: &LangHost,
         index: &SymbolIndex,
         doc: &Document,
     ) -> Arc<FileAnalysis> {
-        let epoch = crate::lang::host_epoch(host);
-        let methods = index.user_methods().len();
-        if let Some(e) = self.entries.get(&doc.uri) {
-            if e.version == doc.version && e.epoch == epoch && e.methods == methods {
+        let epoch = Self::epoch_of(host, index);
+        let key = crate::lang::index::canon(&doc.uri);
+        if let Some(e) = self.entries.get(&key) {
+            if e.version == doc.version && e.epoch == epoch {
                 return e.analysis.clone();
             }
         }
-        let analysis = Arc::new(lex::analyze(
+        let analysis = Arc::new(lex::analyze_with_vars(
             host,
             index.user_methods(),
+            index.user_vars(),
             &doc.uri.path(),
             &doc.text,
         ));
-        self.entries.insert(
-            doc.uri.clone(),
-            Entry { version: doc.version, epoch, methods, analysis: analysis.clone() },
-        );
+        self.entries.insert(key, Entry { version: doc.version, epoch, analysis: analysis.clone() });
         analysis
     }
 
     pub fn invalidate(&mut self, uri: &Url) {
-        self.entries.remove(uri);
+        self.entries.remove(&crate::lang::index::canon(uri));
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
-    }
-
-    pub fn retain_uris(&mut self, keep: &[Url]) {
-        self.entries.retain(|u, _| keep.contains(u));
     }
 
     pub fn len(&self) -> usize {
@@ -108,5 +108,33 @@ mod tests {
         let a3 = cache.get_or_analyze(&host, &index, &doc);
         assert!(!Arc::ptr_eq(&a1, &a3));
         assert!(a3.functions().any(|d| d.name == "BAR"));
+    }
+
+    #[test]
+    fn cache_misses_when_method_table_changes_but_size_does_not() {
+        // 回归：改名（集合变了、个数没变）必须让缓存失效。
+        use std::collections::BTreeSet;
+        let host = LangHost::without_project();
+        let mut index = SymbolIndex::empty();
+        let doc = Document::new(
+            Url::parse("file:///a.erb").unwrap(),
+            1,
+            "erb".into(),
+            "MYFUNC 1\n".to_string(),
+        );
+        let mut methods = BTreeSet::new();
+        methods.insert("MYFUNC".to_string());
+        let other = crate::lang::lex::analyze(&host, &methods, "b.erb", "@MYFUNC\nRETURN\n");
+        index.upsert(Url::parse("file:///b.erb").unwrap(), &other);
+
+        let mut cache = AnalysisCache::default();
+        let a1 = cache.get_or_analyze(&host, &index, &doc);
+        assert!(a1.diags.is_empty(), "{:?}", a1.diags);
+
+        // b.erb 改名：方法表个数不变，内容变了
+        let renamed = crate::lang::lex::analyze(&host, &methods, "b.erb", "@OTHERQ\nRETURN\n");
+        index.upsert(Url::parse("file:///b.erb").unwrap(), &renamed);
+        let a2 = cache.get_or_analyze(&host, &index, &doc);
+        assert!(!a2.diags.is_empty(), "改名后 MYFUNC 不再是方法，必须重算并报错");
     }
 }
