@@ -702,6 +702,12 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
             // 没有旧数据（首次请求、或缓存被清）⇒ 回整篇，协议允许。
             let id = format!("{}:{}", doc.version, epoch);
             let previous = world.tokens.get(&key).map(|e| e.data.clone());
+            trace_msg(&format!(
+                "delta key={key} prev_id={:?} cached_id={:?} cached_tokens={:?} 新 id={id}",
+                prev,
+                world.tokens.get(&key).map(|e| e.id.clone()),
+                previous.as_ref().map(|d| d.len())
+            ));
             let ctx = Ctx::new(&world.host, &index, &doc, &analysis);
             let tokens = semantic::full_with_id(&ctx, id.clone());
             drop(index);
