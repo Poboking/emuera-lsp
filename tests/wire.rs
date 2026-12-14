@@ -6,14 +6,42 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+/// 读一帧（`Content-Length` 头 + JSON 体）。失败返回原因而不是 panic —— 读线程要把原因带回主线程。
+fn read_frame(stdout: &mut BufReader<ChildStdout>) -> Result<Value, String> {
+    let mut len = 0usize;
+    loop {
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).map_err(|e| format!("读头失败：{e}"))?;
+        if n == 0 {
+            return Err("服务端提前关闭了 stdout".to_string());
+        }
+        let t = line.trim();
+        if t.is_empty() {
+            break;
+        }
+        if let Some(v) = t.strip_prefix("Content-Length:") {
+            len = v.trim().parse().map_err(|e| format!("Content-Length 非法：{e}"))?;
+        }
+    }
+    let mut buf = vec![0u8; len];
+    stdout.read_exact(&mut buf).map_err(|e| format!("读体失败：{e}"))?;
+    serde_json::from_slice(&buf).map_err(|e| format!("帧 JSON 非法：{e}"))
+}
+
 struct Client {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    /// 读线程把帧推进这个通道。为什么不在 `wait_for` 里直接 `read_line`：那样服务端一旦静默
+    /// （崩溃、卡在某个锁上、或压根没发这条消息），`read_line` 会一直阻塞，超时形同虚设 ——
+    /// CI 上因此出现过三次「同一步挂 8 分钟到 11 小时」的事故。
+    rx: Receiver<Value>,
+    /// 读线程看到 EOF 或读帧出错时置位，超时报告里带上真因。
+    reader_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     next_id: i64,
 }
 
@@ -28,7 +56,28 @@ impl Client {
             .expect("起服务进程");
         let stdin = child.stdin.take().expect("stdin");
         let stdout = BufReader::new(child.stdout.take().expect("stdout"));
-        Self { child, stdin, stdout, next_id: 1 }
+        let (tx, rx) = channel();
+        let reader_error = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let err = reader_error.clone();
+        std::thread::spawn(move || {
+            let mut out = stdout;
+            loop {
+                match read_frame(&mut out) {
+                    Ok(v) => {
+                        if tx.send(v).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut slot) = err.lock() {
+                            *slot = Some(e);
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+        Self { child, stdin, rx, reader_error, next_id: 1 }
     }
 
     fn send(&mut self, msg: Value) {
@@ -36,25 +85,6 @@ impl Client {
         write!(self.stdin, "Content-Length: {}\r\n\r\n", body.len()).expect("写头");
         self.stdin.write_all(&body).expect("写体");
         self.stdin.flush().expect("flush");
-    }
-
-    fn read_msg(&mut self) -> Value {
-        let mut len = 0usize;
-        loop {
-            let mut line = String::new();
-            let n = self.stdout.read_line(&mut line).expect("读头");
-            assert!(n > 0, "服务端提前关闭了 stdout");
-            let t = line.trim();
-            if t.is_empty() {
-                break;
-            }
-            if let Some(v) = t.strip_prefix("Content-Length:") {
-                len = v.trim().parse().expect("Content-Length");
-            }
-        }
-        let mut buf = vec![0u8; len];
-        self.stdout.read_exact(&mut buf).expect("读体");
-        serde_json::from_slice(&buf).expect("JSON")
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {
@@ -71,10 +101,28 @@ impl Client {
     fn wait_for(&mut self, pred: impl Fn(&Value) -> bool) -> Value {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            assert!(Instant::now() < deadline, "等消息超时");
-            let m = self.read_msg();
-            if pred(&m) {
-                return m;
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "等消息超时（30 s）");
+            match self.rx.recv_timeout(left.min(Duration::from_millis(500))) {
+                Ok(m) => {
+                    if pred(&m) {
+                        return m;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(e) = self.reader_error.lock().ok().and_then(|g| g.clone()) {
+                        panic!("服务端读取线程已退出：{e}");
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    let reason = self
+                        .reader_error
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .unwrap_or_else(|| "读线程结束（stdout 关闭）".to_string());
+                    panic!("服务端没有消息了：{reason}");
+                }
             }
         }
     }
@@ -406,7 +454,7 @@ fn workspace_symbol_streams_partial_results() {
     let mut chunks = 0usize;
     let mut total = 0usize;
     let resp = loop {
-        let m = c.read_msg();
+        let m = c.wait_for(|_| true);
         if m.get("id").and_then(|v| v.as_i64()) == Some(id) {
             break m;
         }
