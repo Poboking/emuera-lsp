@@ -169,6 +169,24 @@ def main():
     lines = text.split("\n")
     check("语料文件零诊断", len(diags) == 0, f"{len(diags)} 条：{diags[:2]}")
 
+    # 工作区级 pull 诊断：真语料上是「全部打开文档 + 索引里带诊断的已关闭文件」。
+    wd = c.request("workspace/diagnostic", {"previousResultIds": [], "identifier": None})
+    wd_items = (wd.get("result") or {}).get("items") or []
+    check("workspace/diagnostic 有报告", len(wd_items) >= 1, f"{len(wd_items)} 份")
+    check("workspace/diagnostic 覆盖打开的文件",
+          any(x.get("uri") == uri for x in wd_items), str(wd_items)[:120])
+    prev = [{"uri": x.get("uri"), "value": x.get("resultId")} for x in wd_items]
+    wd2 = c.request("workspace/diagnostic", {"previousResultIds": prev, "identifier": None})
+    again = (wd2.get("result") or {}).get("items") or []
+    check("workspace/diagnostic 未变时回 unchanged",
+          bool(again) and all(x.get("kind") == "unchanged" for x in again), str(again)[:120])
+
+    dd = c.request("textDocument/diagnostic", {"textDocument": {"uri": uri}})["result"] or {}
+    check("单文档 pull 诊断带 resultId", bool(dd.get("resultId")), str(dd)[:80])
+    dd2 = c.request("textDocument/diagnostic",
+                    {"textDocument": {"uri": uri}, "previousResultId": dd.get("resultId")})["result"] or {}
+    check("previousResultId 命中时回 unchanged", dd2.get("kind") == "unchanged", str(dd2)[:80])
+
     ds = c.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})["result"] or []
     check("文档符号非空", len(ds) > 0, f"{len(ds)} 项")
     check("文档符号是嵌套 DocumentSymbol", bool(ds) and "range" in ds[0] and "selectionRange" in ds[0],

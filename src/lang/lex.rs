@@ -88,6 +88,10 @@ pub struct Definition {
     pub argc: i32,
     /// 形参名（有原型时）。
     pub params: Vec<String>,
+    /// 仅 [`DefKind::Variable`] 有意义：`#DIM*` 的修饰符位集（CONST/SAVEDATA/…）。
+    pub flags: crate::lang::vars::VarFlags,
+    /// 仅 [`DefKind::Variable`] 有意义：`DIM` / `DIMS` / `DIMF`。
+    pub dim: crate::lang::vars::DimKind,
 }
 
 /// 一处调用/引用。
@@ -178,52 +182,86 @@ struct LineMap {
 
 impl LineMap {
     /// 建表。返回 `(map, resolved)`：`resolved=false` 表示只能降级成单行映射。
+    ///
+    /// 输入只有三个**权威**事实：物理行、上游读取器给的 `phys_span`、逻辑行 `content`。
+    /// 恢复规则就是读取器自己那条（`logical.rs:400-453`）：
+    ///
+    /// ```text
+    /// sb   = concat(physical[k] + joiner for k in span.0+1 .. span.1)   // 块内各行原样
+    /// ws   = skip_ws_fast(sb)                                          // 整块行首空白/注释
+    /// content == &sb[ws..]
+    /// ```
+    ///
+    /// 旧实现不知道块在哪，只能「从 `line_no` 向前扫最多 4096 行找一行孤立的 `{`，再把候选行拼起来
+    /// 要求 content 是它的后缀」——多一份启发式、多一个窗口常量。上游 `3fcd36e00` 把 `phys_span`
+    /// 导出之后，这些都能删掉：块首块尾是**读出来的**，不是**猜出来的**。
     fn build(
         physical: &[String],
-        line_no: u32,
+        span: (u32, u32),
         content: &str,
         full_space: bool,
         debug_mode: bool,
         joiner: &str,
     ) -> (Self, bool) {
         let len = content.len();
-        let single = |base: usize| LineMap { kind: LineMapKind::Single { line: line_no, base }, len };
-        let phys0 = physical.get(line_no as usize).map(String::as_str).unwrap_or("");
-        let lead = lead_ws_len(phys0, full_space, debug_mode);
-        let mut base = lead.min(phys0.len());
-        // 读取器只对首物理行剥一个 BOM；content 里没有它，所以基准要跨过它。
-        if line_no == 0 && phys0.starts_with(BOM) {
-            base = (base + BOM.len_utf8()).min(phys0.len());
+        let (first, last) = (span.0, span.1);
+        let single = |line: u32, base: usize| LineMap {
+            kind: LineMapKind::Single { line, base },
+            len,
+        };
+
+        // 单行逻辑行：content 就是该物理行去掉行首空白（与首行 BOM）之后的部分。
+        if first == last {
+            let phys0 = physical.get(last as usize).map(String::as_str).unwrap_or("");
+            let mut base = lead_ws_len(phys0, full_space, debug_mode).min(phys0.len());
+            // 读取器只对首物理行剥一个 BOM；content 里没有它，所以基准要跨过它。
+            if last == 0 && phys0.starts_with(BOM) {
+                base = (base + BOM.len_utf8()).min(phys0.len());
+            }
+            if phys0.get(base..) == Some(content) {
+                return (single(last, base), true);
+            }
+            if content.is_empty() {
+                return (single(last, base), true);
+            }
+            // 走到这里说明 lead_ws_len 与读取器不一致（镜像漂移）：不猜，降级并计入 unmapped。
+            return (single(last, 0), false);
         }
-        if phys0.len() >= base && &phys0[base..] == content {
-            return (single(base), true);
+
+        // `{}` 连续块：块首块尾由 `phys_span` 给出，内容行 = (块首, 块尾) 开区间。
+        if content.is_empty() || last <= first + 1 {
+            return (single(last, 0), false);
         }
-        if content.is_empty() {
-            return (single(0), true);
+        let inner: Vec<u32> = ((first + 1)..last).collect();
+        let mut sb = String::new();
+        for &k in &inner {
+            sb.push_str(physical.get(k as usize).map(String::as_str).unwrap_or(""));
+            sb.push_str(joiner);
         }
-        if let Some(segs) = rebuild_block(physical, line_no, content, joiner) {
-            return (LineMap { kind: LineMapKind::Segments(segs), len }, true);
+        let ws = lead_ws_len(&sb, full_space, debug_mode).min(sb.len());
+        if sb.get(ws..) != Some(content) {
+            // 同上：镜像漂移就降级，不猜位置（错位比缺失更坏）。
+            return (single(last, 0), false);
         }
-        // 降级：不猜，按旧行为（该行行首）映射，并记一条 unmapped。
-        (single(0), false)
+        let mut segs = Vec::with_capacity(inner.len());
+        let mut cur = 0usize;
+        for &k in &inner {
+            let line = physical.get(k as usize).map(String::as_str).unwrap_or("");
+            let (pstart, pend) = (cur, cur + line.len());
+            cur = pend + joiner.len();
+            let cs = pstart.saturating_sub(ws);
+            let ce = pend.saturating_sub(ws).min(content.len());
+            if ce > cs {
+                segs.push(Seg { cs, ce, phys: k, pbase: ws.saturating_sub(pstart) });
+            }
+        }
+        if segs.is_empty() || segs[0].cs != 0 {
+            return (single(last, 0), false);
+        }
+        (LineMap { kind: LineMapKind::Segments(segs), len }, true)
     }
 
     /// 该逻辑行覆盖的物理行闭区间：单行 `(n, n)`；`{}` 块 `(首行, 末行)`。
-    ///
-    /// 只在测试里用（与上游 `phys_span` 对拍），故 `cfg(test)`。
-    #[cfg(test)]
-    ///
-    /// 用来与上游 `LogicalLine.phys_span` 对拍：两边算的是同一件事，谁漂了都该立刻红
-    /// （见 `line_map_span_matches_upstream_phys_span`）。
-    fn phys_span(&self) -> (u32, u32) {
-        match &self.kind {
-            LineMapKind::Single { line, .. } => (*line, *line),
-            LineMapKind::Segments(segs) => match (segs.first(), segs.last()) {
-                (Some(a), Some(b)) => (a.phys, b.phys),
-                _ => (0, 0),
-            },
-        }
-    }
 
     /// content 内字节 offset → (物理行, UTF-16 列)。offset 越界按 content 长度处理。
     fn pos(&self, physical: &[String], off: usize) -> (u32, u32) {
@@ -294,57 +332,6 @@ fn lead_ws_len(s: &str, full_space: bool, debug_mode: bool) -> usize {
 }
 
 /// 重建 `{}` 连续块的段表；校验不过返回 `None`（调用方降级）。
-fn rebuild_block(physical: &[String], line_no: u32, content: &str, joiner: &str) -> Option<Vec<Seg>> {
-    // 向前找块起始 `{`（限定窗口，避免退化扫描）。
-    const LOOKBACK: u32 = 4096;
-    let lo = line_no.saturating_sub(LOOKBACK);
-    let mut open = None;
-    let mut i = line_no;
-    while i > lo {
-        i -= 1;
-        match physical.get(i as usize) {
-            Some(l) if l.trim() == "{" => {
-                open = Some(i);
-                break;
-            }
-            Some(_) => continue,
-            None => break,
-        }
-    }
-    let open = open?;
-    let inner: Vec<u32> = ((open + 1)..line_no).collect();
-    if inner.is_empty() {
-        return None;
-    }
-    // 拼接形态必须让 content 成为它的**真后缀**（不做模糊匹配）。
-    let mut full = String::new();
-    for &k in &inner {
-        full.push_str(physical.get(k as usize).map(String::as_str).unwrap_or(""));
-        full.push_str(joiner);
-    }
-    if full.len() < content.len() || !full.ends_with(content) {
-        return None;
-    }
-    let base = full.len() - content.len();
-    let mut segs = Vec::with_capacity(inner.len());
-    let mut cur = 0usize;
-    for &k in &inner {
-        let line = physical.get(k as usize).map(String::as_str).unwrap_or("");
-        let lend = line.len();
-        let pstart = cur;
-        let pend = cur + lend;
-        cur = pend + joiner.len();
-        let cs = pstart.saturating_sub(base).min(content.len());
-        let ce = if pend > base { (pend - base).min(content.len()) } else { 0 };
-        if ce > cs {
-            segs.push(Seg { cs, ce, phys: k, pbase: base.saturating_sub(pstart) });
-        }
-    }
-    if segs.is_empty() || segs[0].cs != 0 {
-        return None;
-    }
-    Some(segs)
-}
 
 // ---------------------------------------------------------------------------
 // 分析主循环
@@ -367,6 +354,8 @@ pub fn analyze(
     let debug_mode = host.project.lexer.debug_mode;
     // 连接符：与读取器同一表达式（`replace_continuation_br` 去掉引号）。
     let joiner: String = host.project.lexer.replace_continuation_br.replace('"', "");
+    // `.ERH` 里首个 `@` 标签之前的 `#DIM` 才是全局变量（Emuera 装载器口径，同上游 `dim-dump`）。
+    let is_erh = path_label.to_ascii_lowercase().ends_with(".erh");
 
     let mut reader = LogicalLineReader::with_config(
         erbcc_lang::logical::split_lines(text_src),
@@ -391,14 +380,12 @@ pub fn analyze(
         match reader.read_logical_line() {
             Ok(Some(line)) => {
                 let line_no = line.line_no.max(0) as u32;
-                let (map, resolved) = LineMap::build(
-                    &physical,
-                    line_no,
-                    &line.content,
-                    full_space,
-                    debug_mode,
-                    &joiner,
+                let span = (
+                    line.phys_span.0.max(0) as u32,
+                    line.phys_span.1.max(0) as u32,
                 );
+                let (map, resolved) =
+                    LineMap::build(&physical, span, &line.content, full_space, debug_mode, &joiner);
                 if !resolved {
                     out.unmapped_lines += 1;
                 }
@@ -425,6 +412,7 @@ pub fn analyze(
                     &physical,
                     in_function,
                     current_fn.as_deref(),
+                    is_erh,
                     &mut out,
                 );
 
@@ -621,10 +609,9 @@ fn reader_error_diag(e: &LexError, next_phys: u32, physical: &[String]) -> Diagn
 /// 语料分布（4,517 文件）：`CONST` 11,653 / `DYNAMIC` 9,736 / `SAVEDATA` 868 /
 /// `REF` 732 / `CHARADATA` 93。只有在修饰符**后面还有别的标识符**时才剥
 /// （`#DIM CONST` 这种把 CONST 当变量名的写法要保住）。
-const DIM_MODIFIERS: &[&str] =
-    &["CONST", "REF", "DYNAMIC", "STATIC", "GLOBAL", "SAVEDATA", "CHARADATA"];
 
-/// 从一条逻辑行里抽定义。`in_function` 决定 `#DIM` 是全局还是局部（见 [`VarScope`]）。
+#[allow(clippy::too_many_arguments)]
+
 fn collect_defs(
     raw: &str,
     kind: LineKind,
@@ -632,6 +619,7 @@ fn collect_defs(
     physical: &[String],
     in_function: bool,
     current_fn: Option<&str>,
+    is_erh: bool,
     out: &mut FileAnalysis,
 ) {
     let trimmed = raw.trim_start();
@@ -672,12 +660,11 @@ fn collect_defs(
                 params,
             );
         }
-        LineKind::Sharp => collect_sharp(raw, lead, map, physical, in_function, current_fn, out),
+        LineKind::Sharp => collect_sharp(raw, lead, map, physical, in_function, current_fn, is_erh, out),
         LineKind::Code => {}
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_def(
     out: &mut FileAnalysis,
     map: &LineMap,
@@ -697,6 +684,8 @@ fn push_def(
     let (_, end_col) = map.pos(physical, start + name_len);
 
     out.defs.push(Definition {
+        flags: crate::lang::vars::VarFlags::default(),
+        dim: crate::lang::vars::DimKind::default(),
         name: name.to_string(),
         kind,
         scope,
@@ -716,6 +705,7 @@ fn collect_sharp(
     physical: &[String],
     in_function: bool,
     current_fn: Option<&str>,
+    is_erh: bool,
     out: &mut FileAnalysis,
 ) {
     let body = &raw[lead..];
@@ -772,24 +762,41 @@ fn collect_sharp(
             );
         }
         d if d.starts_with("#DIM") => {
-            let scope = if in_function { VarScope::Local } else { VarScope::Global };
-            for (name, offset) in split_decl_names(rest) {
-                let name_len = name.len();
-                push_def(
-                    out,
-                    map,
-                    physical,
-                    &name,
-                    DefKind::Variable,
-                    scope,
-                    rest_lead + offset,
-                    name_len,
-                    -1,
-                    Vec::new(),
-                );
-            }
+            // 变量声明只有一份解析实现（`lang::vars`，与上游 `parse_dim_decl` 对齐）。
+            let Some(decl) = crate::lang::vars::parse_dim_decl(raw) else { return };
+            // 作用域口径与上游 `dim-dump` 一致：`.ERH` 首个 `@` 标签之前 = 全局（跨文件可见）；
+            // 其余（函数体内，或 `.ERB` 首个标签之前 —— 原版装载会报错的那类）一律文件私有。
+            // 把 `.ERB` 的那类当全局会让别的文件看见本不该存在的变量。
+            let scope = if is_erh && !in_function { VarScope::Global } else { VarScope::Local };
+            push_var_def(out, map, physical, &decl, scope);
         }
         _ => {}
+    }
+}
+
+/// 变量声明 → 定义（名字偏移直接用解析器给的字节位置，不再二次切分）。
+fn push_var_def(
+    out: &mut FileAnalysis,
+    map: &LineMap,
+    physical: &[String],
+    decl: &crate::lang::vars::DimDecl,
+    scope: VarScope,
+) {
+    push_def(
+        out,
+        map,
+        physical,
+        &decl.name,
+        DefKind::Variable,
+        scope,
+        decl.name_at,
+        decl.name_len,
+        -1,
+        Vec::new(),
+    );
+    if let Some(d) = out.defs.last_mut() {
+        d.flags = decl.flags;
+        d.dim = decl.kind;
     }
 }
 
@@ -800,66 +807,8 @@ fn collect_sharp(
 /// 1. 名字区截止到**第一个顶层 `=`** —— 之后是初始化表达式，不产生名字；
 /// 2. 先剥前置修饰符（[`DIM_MODIFIERS`]，仅当后面还有标识符）；
 /// 3. 名字区内按 `,` 分段，每段取首个标识符；纯数字是维度，跳过。
-fn split_decl_names(rest: &str) -> Vec<(String, usize)> {
-    let decl_full = match split_at_top_level_eq(rest) {
-        Some((d, _)) => d,
-        None => rest,
-    };
-
-    // 1) 剥修饰符（可能连续多个）
-    let mut cursor = 0usize;
-    loop {
-        let seg = &decl_full[cursor..];
-        let head = seg.trim_start();
-        let head_off = cursor + (seg.len() - head.len());
-        let stop = head.find(|c: char| is_identifier_terminator(c)).unwrap_or(head.len());
-        let token = &head[..stop];
-        if DIM_MODIFIERS.contains(&token.to_ascii_uppercase().as_str()) {
-            let after = &head[stop..];
-            let after_trim = after.trim_start();
-            let nt = after_trim.find(|c: char| is_identifier_terminator(c)).unwrap_or(after_trim.len());
-            if !after_trim[..nt].is_empty() {
-                cursor = head_off + stop + (after.len() - after_trim.len());
-                continue;
-            }
-        }
-        break;
-    }
-    let decl = &decl_full[cursor..];
-
-    let mut out = Vec::new();
-    let mut seg_start = 0usize;
-    for part in decl.split(',') {
-        let head = part.trim_start();
-        let head_off = cursor + seg_start + (part.len() - head.len());
-        seg_start += part.len() + 1;
-        let stop = head.find(|c: char| is_identifier_terminator(c)).unwrap_or(head.len());
-        if stop == 0 {
-            continue;
-        }
-        let token = &head[..stop];
-        // 纯数字 = 维度，不是名字
-        if token.chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        out.push((token.to_string(), head_off));
-    }
-    out
-}
 
 /// 在**顶层**（不在括号里）找第一个 `=`，返回 `(左, 右)`（`=` 归右侧）。
-fn split_at_top_level_eq(s: &str) -> Option<(&str, &str)> {
-    let mut depth = 0i32;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth -= 1,
-            '=' if depth == 0 => return Some((&s[..i], &s[i + 1..])),
-            _ => {}
-        }
-    }
-    None
-}
 
 /// `(A, B=1, C)` → `["A", "B", "C"]`
 fn parse_param_list(tail: &str) -> Vec<String> {
@@ -1198,7 +1147,9 @@ mod tests {
         let labels: Vec<_> = a.defs.iter().filter(|d| d.kind == DefKind::GotoLabel).collect();
         assert_eq!(labels.len(), 1);
         let vars: Vec<_> = a.variables().map(|d| d.name.as_str()).collect();
-        assert_eq!(vars, vec!["A", "B", "C", "S"]);
+        // `#DIM A, B, 10` 只声明 **A**：逗号后面是维度表达式（上游 `parse_dim_decl` 口径，
+        // 旧实现把每个逗号段都当名字，于是 `B` 成了幽灵变量）。
+        assert_eq!(vars, vec!["A", "C", "S"]);
         assert!(a.defs.iter().any(|d| d.kind == DefKind::Macro && d.name == "MAX"));
     }
 
@@ -1309,10 +1260,17 @@ mod tests {
     /// 必须和读取器现场记的一致。谁漂了都立刻红（这是「位置模型」唯一的跨实现校验）。
     ///
     /// 需要真语料（`ERATW_GAMEDIR`）；没设就跳过 —— CI 上没有语料，别把「跳过」当绿。
+    /// 位置模型的唯一不变量：**逻辑行号 = `phys_span` 的末行**，且 `LineMap` 必须能解析出映射。
+    ///
+    /// 为什么这条最要紧：`LineMap` 现在**只吃** `phys_span`（不再向前找 `{`、不再后缀校验），
+    /// 所以一旦上游改了口径，或我们镜像的 `lead_ws_len` 与读取器的 `skip_ws_fast` 不一致，
+    /// `build` 会降级（`resolved=false`）—— 表现为诊断位置整体漂到行首。这条闸就是钉它。
+    ///
+    /// 需要真语料（`ERATW_GAMEDIR`）；没设就跳过 —— CI 上没有语料，别把「跳过」当绿。
     #[test]
-    fn line_map_span_matches_upstream_phys_span() {
+    fn logical_line_maps_within_its_phys_span() {
         let Ok(root) = std::env::var("ERATW_GAMEDIR") else {
-            eprintln!("跳过 line_map_span_matches_upstream_phys_span：未设 ERATW_GAMEDIR");
+            eprintln!("跳过 logical_line_maps_within_its_phys_span：未设 ERATW_GAMEDIR");
             return;
         };
         let root = std::path::PathBuf::from(root);
@@ -1324,6 +1282,7 @@ mod tests {
         let joiner: String = host.project.lexer.replace_continuation_br.replace('"', "");
         let mut checked = 0usize;
         let mut blocks = 0usize;
+        let mut degraded = Vec::new();
         for p in files.iter().step_by(step) {
             let Ok(bytes) = std::fs::read(p) else { continue };
             let text = erbcc_lang::logical::decode_bytes(&bytes);
@@ -1335,37 +1294,44 @@ mod tests {
                 host.macros().to_vec(),
             );
             while let Ok(Some(line)) = reader.read_logical_line() {
-                let line_no = line.line_no.max(0) as u32;
-                let (map, resolved) =
-                    LineMap::build(&physical, line_no, &line.content, full_space, debug_mode, &joiner);
+                let span = (line.phys_span.0, line.phys_span.1);
+                assert_eq!(line.line_no, span.1, "逻辑行号必须是 span 末行（原版语义）");
+                assert!(span.0 <= span.1, "span 必须是有序区间：{span:?}");
+                let (map, resolved) = LineMap::build(
+                    &physical,
+                    (span.0.max(0) as u32, span.1.max(0) as u32),
+                    &line.content,
+                    full_space,
+                    debug_mode,
+                    &joiner,
+                );
                 if !resolved {
+                    if degraded.len() < 5 {
+                        degraded.push(format!(
+                            "{}:{:?}",
+                            p.display(),
+                            line.content.chars().take(32).collect::<String>()
+                        ));
+                    }
                     continue;
                 }
-                let ours = map.phys_span();
-                let theirs = (line.phys_span.0.max(0) as u32, line.phys_span.1.max(0) as u32);
-                // 两套口径的确定关系（实测确认，不是猜）：
-                //  - 单行逻辑行：两边都是 (n, n)；
-                //  - `{}` 连续块：上游 `phys_span` 含 `{` 与 `}` 两行，我们只覆盖**内容行**，
-                //    即 ours = (theirs.0 + 1, theirs.1 - 1)。
-                let expected = if ours.0 == ours.1 {
-                    theirs
-                } else {
-                    (theirs.0 + 1, theirs.1.saturating_sub(1))
-                };
-                assert_eq!(
-                    ours,
-                    expected,
-                    "{} line_no={line_no} 上游={theirs:?} 内容前缀={:?}",
+                // 映射必须落在自己的 span 内：offset 0 → span 的内容行（块则是块首下一行）。
+                let (mapped_line, _) = map.pos(&physical, 0);
+                let low = if span.0 == span.1 { span.0 } else { span.0 + 1 };
+                assert!(
+                    mapped_line as i32 >= low && mapped_line as i32 <= span.1,
+                    "{} content={:?} 映射到第 {mapped_line} 行，超出 span {span:?}",
                     p.display(),
-                    line.content.chars().take(40).collect::<String>()
+                    line.content.chars().take(32).collect::<String>()
                 );
                 checked += 1;
-                if ours.0 != ours.1 {
+                if span.0 != span.1 {
                     blocks += 1;
                 }
             }
         }
         assert!(checked > 1_000, "样本太少：{checked} 条逻辑行");
+        assert!(degraded.is_empty(), "有逻辑行映射降级（lead_ws_len 漂移？）：{degraded:#?}");
         eprintln!("对拍 {checked} 条逻辑行，其中 {blocks} 条来自连续块");
     }
 

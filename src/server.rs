@@ -20,7 +20,9 @@ use lsp_types::{
     CallHierarchyIncomingCallsParams, CallHierarchyOutgoingCallsParams, CallHierarchyPrepareParams,
     CodeLens, CodeLensParams, CompletionParams, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
     DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentHighlightParams,
-    DocumentDiagnosticParams,
+    DocumentDiagnosticParams, WorkspaceDiagnosticParams, WorkspaceDiagnosticReport,
+    WorkspaceDocumentDiagnosticReport, WorkspaceFullDocumentDiagnosticReport,
+    WorkspaceUnchangedDocumentDiagnosticReport, PreviousResultId,
     DocumentDiagnosticReportKind, DocumentSymbolParams, DocumentSymbolResponse, FoldingRangeParams,
     FullDocumentDiagnosticReport, GotoDefinitionParams,
     HoverParams, InitializeParams, InitializeResult, NumberOrString, Position, ProgressParams, ProgressParamsValue, SymbolInformation,
@@ -359,7 +361,8 @@ fn capabilities(code_lens: bool) -> ServerCapabilities {
         diagnostic_provider: Some(DiagnosticServerCapabilities::Options(DiagnosticOptions {
             identifier: Some(SERVER_NAME.to_string()),
             inter_file_dependencies: false,
-            workspace_diagnostics: false,
+            // 工作区级 pull 诊断：客户端一次问遍全项目（workspace/diagnostic），previousResultIds 变化时只回变更面。
+            workspace_diagnostics: true,
             work_done_progress_options: Default::default(),
         })),
         workspace: Some(WorkspaceServerCapabilities {
@@ -736,12 +739,99 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
         }
         "textDocument/diagnostic" => {
             let p: DocumentDiagnosticParams = parse(params)?;
-            with_ctx(world, &p.text_document.uri, |ctx| {
-                DocumentDiagnosticReportKind::Full(FullDocumentDiagnosticReport {
-                    result_id: None,
-                    items: diagnostics_of(ctx.doc, ctx.analysis),
-                })
-            })
+            let uri = p.text_document.uri.clone();
+            let Some(pulled) = pull_diagnostics(world, &uri) else {
+                return Err((ErrorCode::InvalidParams as i32, format!("读不到文档：{uri}")));
+            };
+            // 客户端回传的 previousResultId 与当前一致 ⇒ 内容没变，回 Unchanged（协议允许整篇也行，
+            // 但 Unchanged 能让 VS Code 跳过整份 items 的解析）。
+            let unchanged = p
+                .previous_result_id
+                .as_ref()
+                .is_some_and(|prev| *prev == pulled.result_id);
+            if unchanged {
+                return to_value(DocumentDiagnosticReportKind::Unchanged(
+                    lsp_types::UnchangedDocumentDiagnosticReport {
+                        result_id: pulled.result_id,
+                    },
+                ));
+            }
+            to_value(DocumentDiagnosticReportKind::Full(FullDocumentDiagnosticReport {
+                result_id: Some(pulled.result_id),
+                items: pulled.items,
+            }))
+        }
+        "workspace/diagnostic" => {
+            let p: WorkspaceDiagnosticParams = parse(params)?;
+            let prev: FxHashMap<Url, String> = p
+                .previous_result_ids
+                .iter()
+                .map(|r: &PreviousResultId| (crate::lang::index::canon(&r.uri), r.value.clone()))
+                .collect();
+
+            // 候选面 = 打开中的文档（缓冲区为准）+ 索引里有诊断的已关闭文件（读盘重算）。
+            // 后者在干净语料上是空集，所以常规请求不读盘；上限 500 防止病态项目把一次请求拖死。
+            let mut targets: Vec<Url> = world.docs.iter().map(|d| d.uri.clone()).collect();
+            {
+                let index = world.index.read().unwrap();
+                let open: FxHashSet<Url> = targets.iter().map(crate::lang::index::canon).collect();
+                for uri in index.files_with_diagnostics() {
+                    if targets.len() >= 500 {
+                        break;
+                    }
+                    if !open.contains(&uri) {
+                        targets.push(uri);
+                    }
+                }
+            }
+
+            let mut reports: Vec<WorkspaceDocumentDiagnosticReport> = Vec::with_capacity(targets.len());
+            for uri in targets {
+                let Some(pulled) = pull_diagnostics(world, &uri) else { continue };
+                let unchanged = prev
+                    .get(&crate::lang::index::canon(&uri))
+                    .is_some_and(|id| *id == pulled.result_id);
+                let version = Some(pulled.version as i64);
+                reports.push(if unchanged {
+                    WorkspaceDocumentDiagnosticReport::Unchanged(
+                        WorkspaceUnchangedDocumentDiagnosticReport {
+                            uri,
+                            version,
+                            unchanged_document_diagnostic_report:
+                                lsp_types::UnchangedDocumentDiagnosticReport {
+                                    result_id: pulled.result_id,
+                                },
+                        },
+                    )
+                } else {
+                    WorkspaceDocumentDiagnosticReport::Full(WorkspaceFullDocumentDiagnosticReport {
+                        uri,
+                        version,
+                        full_document_diagnostic_report: FullDocumentDiagnosticReport {
+                            result_id: Some(pulled.result_id),
+                            items: pulled.items,
+                        },
+                    })
+                });
+            }
+
+            // 分包流式：客户端给了 partialResultToken 就先推块，最终响应留最后一块（协议允许两者并用）。
+            if let Some(token) = p.partial_result_params.partial_result_token.clone() {
+                const CHUNK: usize = 200;
+                let total = reports.len();
+                if total > CHUNK {
+                    for chunk in reports[..total - CHUNK].chunks(CHUNK) {
+                        let items = serde_json::to_value(chunk).unwrap_or(serde_json::Value::Null);
+                        let params = serde_json::json!({ "token": token, "value": { "items": items } });
+                        let _ = world.sender.send(Message::Notification(Notification {
+                            method: "$/progress".to_string(),
+                            params,
+                        }));
+                    }
+                    reports = reports.split_off(total - CHUNK);
+                }
+            }
+            to_value(WorkspaceDiagnosticReport { items: reports })
         }
         "textDocument/semanticTokens/range" => {
             let p: SemanticTokensRangeParams = parse(params)?;
@@ -1084,7 +1174,43 @@ fn flush_diagnostics(world: &mut World) {
 }
 
 /// `FileAnalysis` → LSP 诊断（位置已在分析层换算成 UTF-16）。
-pub fn diagnostics_of(doc: &Document, analysis: &FileAnalysis) -> Vec<lsp_types::Diagnostic> {
+/// 一份文档的诊断快照：`(result_id, 版本, 诊断项)`。
+///
+/// `textDocument/diagnostic` 与 `workspace/diagnostic` **共用**这一个入口 —— 两处各算一套的话，
+/// 「工作区诊断」和「单文档诊断」迟早给出不同结果。`result_id` 由 `版本:方法表代际:上下文代际`
+/// 构成，客户端把它回传，内容没变就只回 `Unchanged`（省掉整份 items 的序列化）。
+struct Pulled {
+    version: i32,
+    result_id: String,
+    items: Vec<lsp_types::Diagnostic>,
+}
+
+fn pull_diagnostics(world: &mut World, uri: &Url) -> Option<Pulled> {
+    // 打开中的文档以**缓冲区**为准；已关闭的文件以磁盘为准（读一次，进 byte-budget 缓存）。
+    let doc = match world.docs.get(uri).cloned() {
+        Some(d) => d,
+        None => {
+            let path = uri.to_file_path().ok()?;
+            let bytes = std::fs::read(&path).ok()?;
+            let text = erbcc_lang::logical::decode_bytes(&bytes);
+            Document::new(uri.clone(), 0, "erb".into(), text)
+        }
+    };
+    let (analysis, epoch) = {
+        let index = world.index.read().unwrap();
+        (
+            world.cache.get_or_analyze(&world.host, &index, &doc),
+            semantic_epoch(index.epoch(), world.host.generation),
+        )
+    };
+    Some(Pulled {
+        version: doc.version,
+        result_id: format!("{}:{}", doc.version, epoch),
+        items: diagnostics_of(&doc, &analysis),
+    })
+}
+
+fn diagnostics_of(doc: &Document, analysis: &FileAnalysis) -> Vec<lsp_types::Diagnostic> {
     let mut out = Vec::with_capacity(analysis.diags.len());
     let line_count = doc.line_count();
     for d in &analysis.diags {

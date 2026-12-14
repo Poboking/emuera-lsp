@@ -158,6 +158,21 @@ impl SymbolIndex {
     }
 
     /// 文件级 #DIM（全局变量）的定义点。
+    /// 索引里**有诊断**的已关闭文件（工作区级 pull 诊断的候选集）。
+    ///
+    /// 打开中的文档走缓冲区，不在这里（避免同一文件两套口径）。语料干净时这个集合是空的，
+    /// 所以常规请求不会因此读盘。
+    pub fn files_with_diagnostics(&self) -> Vec<Url> {
+        let mut out: Vec<Url> = self
+            .files
+            .iter()
+            .filter(|(_, f)| f.diag_count > 0)
+            .map(|(k, _)| k.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
     pub fn globals(&self, name_upper: &str) -> &[(Url, Definition)] {
         self.globals.get(name_upper).map(|v| v.as_slice()).unwrap_or(&[])
     }
@@ -616,13 +631,18 @@ mod tests {
     #[test]
     fn file_scope_dim_becomes_global_and_local_dim_does_not() {
         let mut idx = SymbolIndex::empty();
-        let g = analyze(&host(), &BTreeSet::new(), "g.erb", "#DIM GOLD\n@F\nRETURN\n");
-        idx.upsert(Url::parse("file:///g.erb").unwrap(), &g);
+        // 全局 = `.ERH` 里首个 `@` 标签之前的 `#DIM`（Emuera 装载器口径，同上游 `dim-dump`）。
+        let g = analyze(&host(), &BTreeSet::new(), "g.erh", "#DIM GOLD\n");
+        idx.upsert(Url::parse("file:///g.erh").unwrap(), &g);
         let l = analyze(&host(), &BTreeSet::new(), "l.erb", "@G\n#DIM TMP\nRETURN\n");
         idx.upsert(Url::parse("file:///l.erb").unwrap(), &l);
+        // `.ERB` 文件级 `#DIM` 属于原版装载会报错的那类（上游叫 orphan）：文件私有，不算全局。
+        let o = analyze(&host(), &BTreeSet::new(), "o.erb", "#DIM GHOST\n@F\nRETURN\n");
+        idx.upsert(Url::parse("file:///o.erb").unwrap(), &o);
 
-        assert_eq!(idx.globals("GOLD").len(), 1, "文件级 #DIM 应进全局表");
+        assert_eq!(idx.globals("GOLD").len(), 1, ".ERH 文件级 #DIM 应进全局表");
         assert!(idx.globals("TMP").is_empty(), "函数体内 #DIM 不该进全局表");
+        assert!(idx.globals("GHOST").is_empty(), ".ERB 文件级 #DIM 是 orphan，不算全局");
         assert!(!idx.known_name("GOLD"), "全局变量不该被当成函数名");
         assert!(idx.global_names().any(|n| n == "GOLD"));
     }
@@ -630,8 +650,8 @@ mod tests {
     #[test]
     fn removing_file_drops_globals_too() {
         let mut idx = SymbolIndex::empty();
-        let uri = Url::parse("file:///g.erb").unwrap();
-        let g = analyze(&host(), &BTreeSet::new(), "g.erb", "#DIM GOLD\n@F\nRETURN\n");
+        let uri = Url::parse("file:///g.erh").unwrap();
+        let g = analyze(&host(), &BTreeSet::new(), "g.erh", "#DIM GOLD\n");
         idx.upsert(uri.clone(), &g);
         assert_eq!(idx.globals("GOLD").len(), 1);
         idx.remove(&uri);

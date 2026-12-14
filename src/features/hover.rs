@@ -19,24 +19,27 @@ pub fn hover(ctx: &Ctx, pos: Position) -> Option<Hover> {
     let span = crate::text::word_span(line, pos.character)?;
     let range = crate::text::range_in_line(line, pos.line, span.0, span.1);
 
-    // 1) 本文件的 #DIM 变量
+    // 1) 本文件里的 `#DIM` 变量（函数体内 = 局部，`.ERH` 首个 @ 之前 = 全局）
     if let Some(d) = ctx.analysis.variables().find(|d| d.name.eq_ignore_ascii_case(word)) {
+        let scope = if d.scope == crate::lang::lex::VarScope::Global { "全局" } else { "局部" };
         return Some(hover_md(
             format!(
-                "**局部变量** `{}`\n\n`#DIM` 声明于第 {} 行",
+                "**{scope}变量** `{}`\n\n```erb\n{}\n```\n\n声明于第 {} 行",
                 d.name,
+                crate::lang::vars::headline(d.dim, d.flags, &d.name, &[]),
                 d.decl_line + 1
             ),
             range,
         ));
     }
 
-    // 1b) 项目级 `#DIM`（文件级声明 = 全局变量）
+    // 1b) 项目级 `#DIM`（`.ERH` 文件级声明 = 全局变量）
     if let Some((uri, d)) = ctx.index.globals(&up).first() {
         return Some(hover_md(
             format!(
-                "**全局变量** `{}`\n\n`#DIM` 声明于 `{}:{}`",
+                "**全局变量** `{}`\n\n```erb\n{}\n```\n\n声明于 `{}:{}`",
                 d.name,
+                crate::lang::vars::headline(d.dim, d.flags, &d.name, &[]),
                 uri.path().rsplit('/').next().unwrap_or_default(),
                 d.decl_line + 1
             ),

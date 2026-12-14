@@ -12,6 +12,7 @@ pub mod config;
 pub mod index;
 pub mod keywords;
 pub mod lex;
+pub mod vars;
 pub mod tables;
 
 use std::borrow::Cow;

@@ -282,6 +282,9 @@ fn initialize_advertises_full_capability_set() {
     // pull 诊断：VS Code 走这条；老客户端仍可用 push。
     assert!(caps["diagnosticProvider"].is_object(), "{caps}");
     assert_eq!(caps["diagnosticProvider"]["interFileDependencies"], false);
+    // 工作区级 pull 诊断（`workspace/diagnostic`）：能力必须真的暴露出去，
+    // 否则 VS Code 不会去问，实现了也等于没有。
+    assert_eq!(caps["diagnosticProvider"]["workspaceDiagnostics"], true, "{caps}");
     assert!(caps["renameProvider"].is_object() || caps["renameProvider"].is_boolean());
     let legend = &caps["semanticTokensProvider"]["legend"]["tokenTypes"];
     assert!(legend.as_array().map(|a| a.len()).unwrap_or(0) >= 10, "{legend}");
@@ -872,3 +875,120 @@ fn cross_file_goto_follows_buffer_after_unsaved_edit() {
     assert_eq!(line, 3, "必须跳到缓冲区里的第 3 行（磁盘是第 0 行）：{resp}");
 }
 
+/// 工作区级 pull 诊断：一次问遍全部打开文档；内容没变时只回 Unchanged。
+#[test]
+fn workspace_diagnostic_reports_open_documents_and_honours_result_ids() {
+    let broken = "ZZNOPE 1\n";
+    let clean = "@OK\nRETURN\n";
+    let root = make_project("wsdiag", &[("bad.ERB", broken), ("good.ERB", clean)]);
+    let mut c = Client::spawn();
+    let bad = file_uri(&root, "ERB/bad.ERB");
+    let good = file_uri(&root, "ERB/good.ERB");
+    c.initialize(Some(file_uri(&root, "x.ERB")));
+    open_doc(&mut c, &bad, broken);
+    open_doc(&mut c, &good, clean);
+
+    let first = c.request(
+        "workspace/diagnostic",
+        json!({"previousResultIds": [], "identifier": null}),
+    );
+    let items = first["result"]["items"].as_array().cloned().unwrap_or_default();
+    assert_eq!(items.len(), 2, "两份打开文档都要报：{first}");
+    let bad_report = items
+        .iter()
+        .find(|r| r["uri"].as_str() == Some(bad.as_str()))
+        .unwrap_or_else(|| panic!("缺少 bad.ERB 的报告：{first}"));
+    let good_report = items
+        .iter()
+        .find(|r| r["uri"].as_str() == Some(good.as_str()))
+        .unwrap_or_else(|| panic!("缺少 good.ERB 的报告：{first}"));
+    assert_eq!(bad_report["kind"].as_str(), Some("full"), "{bad_report}");
+    assert!(
+        !bad_report["items"].as_array().cloned().unwrap_or_default().is_empty(),
+        "坏行必须报诊断：{bad_report}"
+    );
+    assert!(
+        good_report["items"].as_array().cloned().unwrap_or_default().is_empty(),
+        "干净文件不该报：{good_report}"
+    );
+
+    // 把 id 原样回传 ⇒ 全部 Unchanged（省掉整份 items）
+    let prev: Vec<Value> = items
+        .iter()
+        .map(|r| json!({"uri": r["uri"], "value": r["resultId"]}))
+        .collect();
+    let second = c.request("workspace/diagnostic", json!({"previousResultIds": prev}));
+    let again = second["result"]["items"].as_array().cloned().unwrap_or_default();
+    assert_eq!(again.len(), 2, "{second}");
+    assert!(
+        again.iter().all(|r| r["kind"].as_str() == Some("unchanged")),
+        "内容没变应全部 Unchanged：{second}"
+    );
+}
+
+/// 单文档 pull 诊断也要回 resultId，并对 previousResultId 回 Unchanged。
+#[test]
+fn document_diagnostic_result_id_round_trips() {
+    let src = "ZZNOPE 1\n";
+    let root = make_project("docdiag", &[("a.ERB", src)]);
+    let mut c = Client::spawn();
+    let uri = file_uri(&root, "ERB/a.ERB");
+    c.initialize(Some(file_uri(&root, "x.ERB")));
+    open_doc(&mut c, &uri, src);
+
+    let first = c.request("textDocument/diagnostic", json!({"textDocument": {"uri": uri}}));
+    assert_eq!(first["result"]["kind"].as_str(), Some("full"), "{first}");
+    let id = first["result"]["resultId"].as_str().unwrap_or_default().to_string();
+    assert!(!id.is_empty(), "必须回 resultId：{first}");
+
+    let second = c.request(
+        "textDocument/diagnostic",
+        json!({"textDocument": {"uri": uri}, "previousResultId": id}),
+    );
+    assert_eq!(second["result"]["kind"].as_str(), Some("unchanged"), "{second}");
+}
+
+/// 变量声明的结构化视图：补全 detail 与悬停都要带上 `#DIM` 家族与修饰符。
+#[test]
+fn variable_completion_and_hover_show_dim_family_and_modifiers() {
+    let erh = "#DIM SAVEDATA GOLD, 5\n";
+    let src = "@T\nPRINTL GOLD\nRETURN\n";
+    let root = make_project("dimview", &[("vars.erh", erh), ("a.ERB", src)]);
+    let mut c = Client::spawn();
+    let uri = file_uri(&root, "ERB/a.ERB");
+    c.initialize(Some(file_uri(&root, "x.ERB")));
+    open_doc(&mut c, &uri, src);
+
+    // 等索引把 .erh 收进来（didOpen 之后 indexer 才把全局变量灌进去）
+    let mut detail = String::new();
+    for _ in 0..60 {
+        let comp = c.request(
+            "textDocument/completion",
+            json!({"textDocument": {"uri": uri}, "position": {"line": 1, "character": 8}}),
+        );
+        let items = comp["result"]["items"]
+            .as_array()
+            .or_else(|| comp["result"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        if let Some(it) = items.iter().find(|i| i["label"].as_str() == Some("GOLD")) {
+            detail = it["detail"].as_str().unwrap_or_default().to_string();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        detail.contains("SAVEDATA") && detail.contains("GOLD"),
+        "补全 detail 要带修饰符与名字：{detail:?}"
+    );
+
+    let hover = c.request(
+        "textDocument/hover",
+        json!({"textDocument": {"uri": uri}, "position": {"line": 1, "character": 10}}),
+    );
+    let text = hover["result"]["contents"]["value"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("SAVEDATA") && text.contains("全局变量"),
+        "悬停要说明是全局变量且带修饰符：{text:?}"
+    );
+}

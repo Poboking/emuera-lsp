@@ -13,10 +13,13 @@ Emuera ERB 的语言服务器。
 
 ## 功能
 
-- **诊断**：`{}` 连续块与 `[IF]/[SKIPSTART]` 预处理、BOM 与 Shift-JIS、FORM 串未闭合、同文件重复 `@` 定义
+- **诊断**：`{}` 连续块与 `[IF]/[SKIPSTART]` 预处理、BOM 与 Shift-JIS、FORM 串未闭合、同文件重复 `@` 定义；
+  支持 push 与 pull，pull 带 `resultId`（未变只回 `unchanged`），并支持工作区级 `workspace/diagnostic`
 - **补全**：语句位、表达式位、`#` 指令、`@` 函数、`FAMILY:` 关键字（CSV/ERD 表）
 - **导航**：跨文件定义跳转、引用、重命名、文档符号、工作区符号、调用层级（谁在调我 / 我调了谁）
 - **悬停与签名帮助**：内建函数返回型与参数个数、用户函数原型形参、CSV 关键字下标
+- **变量**：`#DIM` / `#DIMS` / `#DIMF` 与修饰符（`CONST` / `SAVEDATA` / `GLOBAL` / `CHARADATA` / `REF` / `DYNAMIC` / `STATIC`）
+  在补全与悬停里带结构化视图；作用域按装载器口径（`.ERH` 首个 `@` 之前 = 全局）
 - **语义高亮**：指令 / 内建 / 用户函数 / 变量族 / CSV 与 ERD 关键字 / 局部与全局变量 / 宏 / 字符串 / 数字 / 注释；
   支持全文、按区间（大文件滚动只传可见区）与 delta
 - **其它**：折叠、选择范围、文档高亮、快速修复（缺函数/标签存根、拼错改到相近定义）、索引进度、code lens
@@ -94,10 +97,12 @@ emuera-lsp --doctor [根]     # 项目根 / 源文件数 / 装载耗时 / 宏表
 
 四条硬约定，改任何一层都要守住（单测/语料闸各钉一条）：
 
-1. **位置只有一个坐标系**。编译器给的是「逻辑行内容内的 offset」，它既不是物理列、也不是物理行
-   （行首空白会被剥掉；`{}` 连续块还会把多行拼成一条）。分析期一次性折成 **(物理行, UTF-16 列)**，
-   之后的诊断/符号/调用点/跳转/改名全都只搬折好的坐标。`FileAnalysis::unmapped_lines` 是这条
-   折算的「降级计数」，语料闸断言它为 0。
+1. **位置只有一个坐标系，块边界只有一个来源**。编译器给的是「逻辑行内容内的 offset」，它既不是
+   物理列、也不是物理行（行首空白会被剥掉；`{}` 连续块还会把多行拼成一条）。分析期一次性折成
+   **(物理行, UTF-16 列)**，之后的诊断/符号/调用点/跳转/改名全都只搬折好的坐标。
+   块的首末行**只取上游读取器的 `LogicalLine.phys_span`**：内容行 = `(span.0, span.1)` 开区间，
+   拼接式与读取器自己的 `sb` + `skip_ws_fast` 逐字对齐 —— 不再「向前扫找 `{` 再后缀校验」。
+   `FileAnalysis::unmapped_lines` 是这条折算的「降级计数」，语料闸断言它为 0。
 2. **一个文件的位置只有一个来源**：当前文档 = 缓冲区，其它文件 = 索引（该文件最近一次分析）。
    索引在 didOpen / didSave / 每次去抖诊断后都从缓冲区刷新，因此不会出现「索引行号 + 缓冲区文本」
    混算 —— 那会让未保存编辑后的改名写坏文件。
@@ -129,7 +134,11 @@ emuera-lsp --doctor [根]     # 项目根 / 源文件数 / 装载耗时 / 宏表
 cargo test -p emuera-lsp                                        # 单测 + 线协议
 cargo test -p erbcc-lang -- --skip erbcc_version_reads_from_core_vm_source
 ERATW_GAMEDIR=<游戏根> cargo test -p emuera-lsp --test corpus   # 真语料双闸：0 诊断 + 位置模型不降级
-python tests/audit.py target/release/emuera-lsp <游戏根>         # 真语料 32 项操作审计
+python tests/audit.py target/release/emuera-lsp <游戏根>         # 真语料 37 项操作审计
+
+# 声明面与上游对拍（把编译期真口径当 oracle，而不是自己写测试自证）
+<上游>/tools/erbcc-rs/target/release/dim-dump <游戏根>/ERB --out target/dims.tsv
+ERATW_GAMEDIR=<游戏根> ERATW_DIM_DUMP_TSV=target/dims.tsv cargo test --test dim_parity
 ```
 
 `crates/erbcc-lang` 是从 `eratw-android-port` 的 `tools/erbcc-rs` 逐字节抽取的语言前端，不要手改：

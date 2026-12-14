@@ -142,7 +142,14 @@ fn push_global_vars(ctx: &Ctx, out: &mut Vec<CompletionItem>, prefix_upper: &str
             .index
             .globals(&name.to_ascii_uppercase())
             .first()
-            .map(|(u, d)| format!("全局变量 · #DIM 于 {}:{}", short_path(u), d.decl_line + 1))
+            .map(|(u, d)| {
+                format!(
+                    "{} · 全局 · {}:{}",
+                    crate::lang::vars::headline(d.dim, d.flags, &d.name, &[]),
+                    short_path(u),
+                    d.decl_line + 1
+                )
+            })
             .unwrap_or_else(|| "全局变量".to_string());
         out.push(item(name, CompletionItemKind::VARIABLE, detail, rank, None));
     }
@@ -157,7 +164,11 @@ fn push_local_vars(ctx: &Ctx, out: &mut Vec<CompletionItem>, prefix_upper: &str,
         out.push(item(
             &d.name,
             CompletionItemKind::VARIABLE,
-            format!("#DIM 声明 · 第 {} 行", d.decl_line + 1),
+            format!(
+                "{} · 局部 · 第 {} 行",
+                crate::lang::vars::headline(d.dim, d.flags, &d.name, &[]),
+                d.decl_line + 1
+            ),
             rank,
             None,
         ));
