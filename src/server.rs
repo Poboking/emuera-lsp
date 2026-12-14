@@ -246,6 +246,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
             Some(Event::Index(idx)) => {
                 let stats = idx.stats();
+                trace_msg(&format!("← index ready {} 文件", stats.files));
                 *world.index.write().unwrap() = *idx;
                 world.index_inflight = false;
                 // 用户方法表变了 ⇒ 全部打开的文档要重算（诊断口径随之变）。
@@ -471,6 +472,11 @@ fn spawn_indexer(host: Arc<LangHost>, root: PathBuf, tx: Sender<Event>, sender: 
 
 /// 返回 `false` 表示收到 `exit`，主循环该收工。
 fn handle_message(world: &mut World, msg: Message) -> bool {
+    match &msg {
+        Message::Request(r) => trace_msg(&format!("→ req {}", r.method)),
+        Message::Notification(n) => trace_msg(&format!("→ note {}", n.method)),
+        Message::Response(_) => {}
+    }
     match msg {
         Message::Request(req) => {
             if req.method == "shutdown" {
@@ -1104,6 +1110,20 @@ fn publish_diagnostics(world: &World, uri: Url, diagnostics: Vec<lsp_types::Diag
     let params = PublishDiagnosticsParams { uri, diagnostics, version: None };
     let note = Notification::new("textDocument/publishDiagnostics".into(), params);
     let _ = world.sender.send(Message::Notification(note));
+}
+
+/// 消息级 trace（`EMUERA_LSP_LOG` 门控）：只在排障时开，正常路径零成本（一次 env 查询由
+/// `OnceLock` 缓存）。
+///
+/// 为什么需要它：线协议测试里「服务端静默」时，只有 stderr（通常为空）和消息序列能定位问题。
+fn trace_msg(msg: &str) {
+    use std::io::Write;
+    static ON: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let path = ON.get_or_init(|| std::env::var("EMUERA_LSP_LOG").ok().map(std::path::PathBuf::from));
+    let Some(path) = path else { return };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{msg}");
+    }
 }
 
 fn log_message(sender: &Sender<Message>, typ: lsp_types::MessageType, message: &str) {

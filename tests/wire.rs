@@ -46,13 +46,22 @@ struct Client {
     stderr_tail: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
     /// 收到过的 publishDiagnostics 的 URI（超时时用来判断是「没发」还是「URI 对不上」）。
     diag_uris: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// 服务端 trace 文件（EMUERA_LSP_LOG）：失败时打印末尾，定位「处理到哪条消息为止」。
+    trace_path: std::path::PathBuf,
     next_id: i64,
 }
 
 impl Client {
     fn spawn() -> Self {
         let exe = env!("CARGO_BIN_EXE_emuera-lsp");
+        let trace_path = std::env::temp_dir().join(format!(
+            "emuera-lsp-wire-trace-{}-{:?}.log",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&trace_path);
         let mut child = Command::new(exe)
+            .env("EMUERA_LSP_LOG", &trace_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -95,7 +104,7 @@ impl Client {
                 }
             }
         });
-        Self { child, stdin, rx, reader_error, stderr_tail, diag_uris: Default::default(), next_id: 1 }
+        Self { child, stdin, rx, reader_error, stderr_tail, diag_uris: Default::default(), trace_path, next_id: 1 }
     }
 
     fn send(&mut self, msg: Value) {
@@ -121,6 +130,16 @@ impl Client {
         format!("\n--- 已收到的 publishDiagnostics URI ---\n{uris:#?}")
     }
 
+    fn trace_dump(&self) -> String {
+        let text = std::fs::read_to_string(&self.trace_path).unwrap_or_default();
+        if text.is_empty() {
+            return format!("（服务端 trace 为空：{}）", self.trace_path.display());
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let tail = &lines[lines.len().saturating_sub(25)..];
+        format!("\n--- 服务端 trace 末尾 ---\n{}", tail.join("\n"))
+    }
+
     fn stderr_dump(&self) -> String {
         let q = match self.stderr_tail.lock() {
             Ok(q) => q,
@@ -141,7 +160,7 @@ impl Client {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            assert!(!left.is_zero(), "等消息超时（30 s）{}{}", self.diag_dump(), self.stderr_dump());
+            assert!(!left.is_zero(), "等消息超时（30 s）{}{}{}", self.diag_dump(), self.trace_dump(), self.stderr_dump());
             match self.rx.recv_timeout(left.min(Duration::from_millis(500))) {
                 Ok(m) => {
                     if m.get("method").and_then(|x| x.as_str()) == Some("textDocument/publishDiagnostics") {
@@ -167,7 +186,7 @@ impl Client {
                         .ok()
                         .and_then(|g| g.clone())
                         .unwrap_or_else(|| "读线程结束（stdout 关闭）".to_string());
-                    panic!("服务端没有消息了：{reason}{}{}", self.diag_dump(), self.stderr_dump());
+                    panic!("服务端没有消息了：{reason}{}{}{}", self.diag_dump(), self.trace_dump(), self.stderr_dump());
                 }
             }
         }
