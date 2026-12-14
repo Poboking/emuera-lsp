@@ -1,5 +1,8 @@
 # emuera-lsp
 
+[![crates.io](https://img.shields.io/crates/v/emuera-lsp.svg)](https://crates.io/crates/emuera-lsp)
+[![docs.rs](https://docs.rs/emuera-lsp/badge.svg)](https://docs.rs/emuera-lsp)
+
 Emuera ERB 的语言服务器。
 
 诊断判据取自 Emuera 编译器本身（语句解析器 + 逻辑行读取器），不是「看起来像不像 ERB」的启发式。
@@ -8,7 +11,7 @@ Emuera ERB 的语言服务器。
 ```text
 协议   LSP over stdio · 位置口径 UTF-16 · 增量同步 · 诊断支持 push 与 pull
 实现   Rust workspace：emuera-lsp（服务端）+ crates/erbcc-lang（语言前端）
-构建   git clone && cargo build --release —— 不需要其它仓库，不需要网络
+构建   cargo install emuera-lsp --version 0.2.0，或 git clone && cargo build --release
 ```
 
 ## 功能
@@ -26,6 +29,15 @@ Emuera ERB 的语言服务器。
 - **其它**：折叠、选择范围、文档高亮、快速修复（缺函数/标签存根、拼错改到相近定义）、索引进度、code lens
 
 ## 安装
+
+从 crates.io 安装（已发布 `0.2.0`）：
+
+```bash
+cargo install emuera-lsp --version 0.2.0
+# 产物：~/.cargo/bin/emuera-lsp（Windows 为 %USERPROFILE%\.cargo\bin\emuera-lsp.exe）
+```
+
+从源码构建：
 
 ```bash
 git clone https://github.com/Poboking/emuera-lsp
@@ -150,9 +162,13 @@ ERATW_GAMEDIR=<游戏根> ERATW_DIM_DUMP_TSV=target/dims.tsv cargo test --test d
 
 ### 发布 crate
 
+当前已发布：`erbcc-lang 0.1.0`（<https://crates.io/crates/erbcc-lang>）与
+`emuera-lsp 0.2.0`（<https://crates.io/crates/emuera-lsp>）；docs.rs 构建均已通过。
+
 两个包按依赖顺序发：`erbcc-lang` 先，`emuera-lsp` 后。根 `Cargo.toml` 对语言前端的依赖同时写
 `path` 与 `version`（仓库内编译走 path，打包上传时 Cargo 会换成 crates.io 上的版本），两处版本必须一致；
-只写 `path` 时 `cargo publish` 会在解析依赖阶段失败。
+只写 `path` 时 `cargo publish` 会在解析依赖阶段失败。升级版本时同步修改
+`crates/erbcc-lang/Cargo.toml` 的 `version`、根 `Cargo.toml` 的 `version` 以及这个依赖的 `version`。
 
 ```bash
 cargo login                 # 写入本机 credentials；CI 环境改用 CARGO_REGISTRY_TOKEN
