@@ -22,6 +22,8 @@ use crate::lang::LangHost;
 struct Entry {
     version: i32,
     epoch: u64,
+    /// 内容指纹：已关闭文档版本恒为 0，重开也可能复用版本号；只认版本号会回放旧分析。
+    fingerprint: u64,
     analysis: Arc<FileAnalysis>,
 }
 
@@ -46,7 +48,7 @@ impl AnalysisCache {
         let epoch = Self::epoch_of(host, index);
         let key = crate::lang::index::canon(&doc.uri);
         if let Some(e) = self.entries.get(&key) {
-            if e.version == doc.version && e.epoch == epoch {
+            if e.version == doc.version && e.epoch == epoch && e.fingerprint == doc.fingerprint {
                 return e.analysis.clone();
             }
         }
@@ -56,7 +58,15 @@ impl AnalysisCache {
             &doc.uri.path(),
             &doc.text,
         ));
-        self.entries.insert(key, Entry { version: doc.version, epoch, analysis: analysis.clone() });
+        self.entries.insert(
+            key,
+            Entry {
+                version: doc.version,
+                epoch,
+                fingerprint: doc.fingerprint,
+                analysis: analysis.clone(),
+            },
+        );
         analysis
     }
 
@@ -107,6 +117,34 @@ mod tests {
         let a3 = cache.get_or_analyze(&host, &index, &doc);
         assert!(!Arc::ptr_eq(&a1, &a3));
         assert!(a3.functions().any(|d| d.name == "BAR"));
+    }
+
+    #[test]
+    fn cache_misses_when_same_version_content_changes() {
+        // 已关闭文件版本恒为 0；同一版本号下内容变了也必须重算，不能回放旧分析。
+        let host = LangHost::without_project();
+        let index = SymbolIndex::empty();
+        let mut cache = AnalysisCache::default();
+        let mut doc = Document::new(
+            Url::parse("file:///a.erb").unwrap(),
+            0,
+            "erb".into(),
+            "@OLD\nRETURN\n".to_string(),
+        );
+        let first = cache.get_or_analyze(&host, &index, &doc);
+        assert!(first.functions().any(|d| d.name == "OLD"));
+        doc.apply(
+            0,
+            &[lsp_types::TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text: "@NEW\nRETURN\n".into(),
+            }],
+        );
+        let second = cache.get_or_analyze(&host, &index, &doc);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(second.functions().any(|d| d.name == "NEW"));
+        assert!(!second.functions().any(|d| d.name == "OLD"));
     }
 
     #[test]

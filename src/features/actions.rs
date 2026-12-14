@@ -83,9 +83,14 @@ fn quickfix(title: String, ctx: &Ctx, edits: Vec<TextEdit>) -> CodeActionOrComma
 }
 
 /// 在文件末尾插入（EOL 处，不做全文重写）。
-fn insert_at_end(ctx: &Ctx, text: String) -> TextEdit {
+fn insert_at_end(ctx: &Ctx, mut text: String) -> TextEdit {
     let last = ctx.doc.line_count().saturating_sub(1);
     let last_text = ctx.doc.line(last).unwrap_or("");
+    // 文件末尾没有换行时，插入点在本行行尾；不补换行会把新存根拼到旧代码同一行
+    // （例如 `JUMP $NOPE` + `$NOPE` → `JUMP $NOPE$NOPE`）。
+    if !last_text.is_empty() && !text.starts_with(['\n', '\r']) {
+        text.insert(0, '\n');
+    }
     TextEdit {
         range: Range {
             start: Position { line: last, character: crate::text::utf16_len(last_text) },
@@ -205,6 +210,32 @@ mod tests {
         let c = Ctx::new(&h, &i, &d, &a);
         let t = titles(code_actions(&c, Range { start: Position { line: 0, character: 6 }, end: Position { line: 0, character: 6 } }, &[]));
         assert!(t.iter().any(|s| s.contains("创建跳转标签")), "{t:?}");
+    }
+
+    #[test]
+    fn label_stub_gets_own_line_without_trailing_newline() {
+        let (h, i, d, a) = ctx_of("JUMP $NOPE");
+        let c = Ctx::new(&h, &i, &d, &a);
+        let actions = code_actions(
+            &c,
+            Range {
+                start: Position { line: 0, character: 6 },
+                end: Position { line: 0, character: 6 },
+            },
+            &[],
+        );
+        let edit = actions
+            .into_iter()
+            .find_map(|a| match a {
+                CodeActionOrCommand::CodeAction(ca)
+                    if ca.title.contains("创建跳转标签") =>
+                {
+                    ca.edit?.changes?.into_values().next()?.into_iter().next()
+                }
+                _ => None,
+            })
+            .expect("应有创建跳转标签的 quickfix");
+        assert_eq!(edit.new_text, "\n$NOPE\n", "不能把标签拼到 JUMP 行尾");
     }
 
     #[test]

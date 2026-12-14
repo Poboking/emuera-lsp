@@ -63,6 +63,8 @@ struct TokenCache {
     /// 语义代际（索引方法表 + 项目上下文）。内容一变就换键 ——
     /// 旧实现用 `(files, definitions)` 两个计数，改名/换实现在计数不变时返回陈旧着色。
     epoch: u64,
+    /// 内容指纹：版本号可能在关闭/重开后复用，不能单独当内容判据。
+    fingerprint: u64,
     /// 给客户端回传的 `result_id`（delta 请求会带回来）
     id: String,
     data: Arc<Vec<lsp_types::SemanticToken>>,
@@ -306,6 +308,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 /// 语义代际：索引方法表内容 + 项目上下文。所有「依赖其它文件的分析结果」的缓存都用它当键。
 fn semantic_epoch(index_epoch: u64, host_generation: u64) -> u64 {
     index_epoch.wrapping_mul(1_000_003).wrapping_add(host_generation)
+}
+
+/// 语义高亮的 resultId：版本 / 语义代际 / 内容指纹。版本号与内容指纹缺一不可 ——
+/// 关闭后重开可能复用版本号，而文档内容已经不同。
+fn token_result_id(doc: &Document, epoch: u64) -> String {
+    format!("{}:{}:{:x}", doc.version, epoch, doc.fingerprint)
 }
 
 fn capabilities(code_lens: bool) -> ServerCapabilities {
@@ -654,10 +662,13 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
             let (doc, analysis) = snapshot(world, &uri)?;
             let index = world.index.read().unwrap();
             let epoch = semantic_epoch(index.epoch(), world.host.generation);
-            let id = format!("{}:{}", doc.version, epoch);
+            let id = token_result_id(&doc, epoch);
             let key = crate::lang::index::canon(&uri);
             if let Some(e) = world.tokens.get(&key) {
-                if e.version == doc.version && e.epoch == epoch {
+                if e.version == doc.version
+                    && e.epoch == epoch
+                    && e.fingerprint == doc.fingerprint
+                {
                     let data = (*e.data).clone();
                     let id = e.id.clone();
                     drop(index);
@@ -675,6 +686,7 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
                 TokenCache {
                     version: doc.version,
                     epoch,
+                    fingerprint: doc.fingerprint,
                     id: id.clone(),
                     data: Arc::new(tokens.data.clone()),
                 },
@@ -692,7 +704,11 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
 
             // 命中缓存且客户端手里的 result_id 就是它 ⇒ 整篇一模一样，回空 edits（省一个数量级带宽）。
             if let Some(e) = world.tokens.get(&key) {
-                if e.version == doc.version && e.epoch == epoch && e.id == prev {
+                if e.version == doc.version
+                    && e.epoch == epoch
+                    && e.fingerprint == doc.fingerprint
+                    && e.id == prev
+                {
                     let id = e.id.clone();
                     drop(index);
                     return to_value(SemanticTokensFullDeltaResult::TokensDelta(SemanticTokensDelta {
@@ -702,12 +718,17 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
                 }
             }
             // 有旧数据 ⇒ 算真正的增量（公共前缀/后缀 + 中间整体替换），客户端拼一下就是整篇。
-            // 没有旧数据（首次请求、或缓存被清）⇒ 回整篇，协议允许。
-            let id = format!("{}:{}", doc.version, epoch);
-            let previous = world.tokens.get(&key).map(|e| e.data.clone());
+            // 只有缓存里的 id 与客户端回传的 previousResultId 是同一个结果，才能拿它当基线；
+            // 否则客户端手里是另一版 token，拼我们的 edits 会得到两份 ToC 的混合体。
+            // 没有可对上的旧数据（首次请求、缓存被清、客户端跳过了一次响应）⇒ 回整篇。
+            let id = token_result_id(&doc, epoch);
+            let previous = world
+                .tokens
+                .get(&key)
+                .filter(|e| e.id == prev)
+                .map(|e| e.data.clone());
             trace_msg(&format!(
-                "delta key={key} prev_id={:?} cached_id={:?} cached_tokens={:?} 新 id={id}",
-                prev,
+                "delta key={key} prev_id={prev:?} cached_id={:?} cached_tokens={:?} 新 id={id}",
                 world.tokens.get(&key).map(|e| e.id.clone()),
                 previous.as_ref().map(|d| d.len())
             ));
@@ -723,6 +744,7 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
                 TokenCache {
                     version: doc.version,
                     epoch,
+                    fingerprint: doc.fingerprint,
                     id: id.clone(),
                     data: Arc::new(tokens.data.clone()),
                 },
@@ -763,35 +785,45 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
         }
         "workspace/diagnostic" => {
             let p: WorkspaceDiagnosticParams = parse(params)?;
-            let prev: FxHashMap<Url, String> = p
+            // 归一键 → (客户端拼写, previousResultId)。清空旧报告时必须回客户端原拼写。
+            let prev: FxHashMap<Url, (Url, String)> = p
                 .previous_result_ids
                 .iter()
-                .map(|r: &PreviousResultId| (crate::lang::index::canon(&r.uri), r.value.clone()))
+                .map(|r: &PreviousResultId| {
+                    (
+                        crate::lang::index::canon(&r.uri),
+                        (r.uri.clone(), r.value.clone()),
+                    )
+                })
                 .collect();
 
             // 候选面 = 打开中的文档（缓冲区为准）+ 索引里有诊断的已关闭文件（读盘重算）。
             // 后者在干净语料上是空集，所以常规请求不读盘；上限 500 防止病态项目把一次请求拖死。
             let mut targets: Vec<Url> = world.docs.iter().map(|d| d.uri.clone()).collect();
+            let mut target_keys: FxHashSet<Url> =
+                targets.iter().map(crate::lang::index::canon).collect();
             {
                 let index = world.index.read().unwrap();
-                let open: FxHashSet<Url> = targets.iter().map(crate::lang::index::canon).collect();
                 for uri in index.files_with_diagnostics() {
                     if targets.len() >= 500 {
                         break;
                     }
-                    if !open.contains(&uri) {
-                        targets.push(uri);
+                    let key = crate::lang::index::canon(&uri);
+                    if target_keys.insert(key) {
+                        // 回包用客户端最近一次拼写，而不是索引内部归一键。
+                        targets.push(index.display(&uri));
                     }
                 }
             }
 
             let mut reports: Vec<WorkspaceDocumentDiagnosticReport> = Vec::with_capacity(targets.len());
             for uri in targets {
+                let key = crate::lang::index::canon(&uri);
                 let Some(pulled) = pull_diagnostics(world, &uri) else { continue };
                 let unchanged = prev
-                    .get(&crate::lang::index::canon(&uri))
-                    .is_some_and(|id| *id == pulled.result_id);
-                let version = Some(pulled.version as i64);
+                    .get(&key)
+                    .is_some_and(|(_, id)| *id == pulled.result_id);
+                let version = pulled.version.map(|v| v as i64);
                 reports.push(if unchanged {
                     WorkspaceDocumentDiagnosticReport::Unchanged(
                         WorkspaceUnchangedDocumentDiagnosticReport {
@@ -813,6 +845,33 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
                         },
                     })
                 });
+            }
+
+            // 客户端还记着、但本次已不再有诊断的文件（修好 / 删除 / 移出项目）必须**明确清空**。
+            // 只省略报告不会让客户端清掉 Problems：客户端会一直保留上一次的 full 报告。
+            // 空 full 报告带 `resultId: null`：清空后客户端不再把它放进 previousResultIds。
+            // 索引重建期间或 500 上限截断时保留旧报告，避免把尚未算完/没轮到的诊断误清空。
+            if !world.index_inflight {
+                let index = world.index.read().unwrap();
+                for (key, (client_uri, _)) in &prev {
+                    if target_keys.contains(key) {
+                        continue;
+                    }
+                    // 索引里仍有诊断：多半是 500 上限外的文件，没轮到而已，不能清。
+                    if index.file(key).map(|f| f.diag_count > 0).unwrap_or(false) {
+                        continue;
+                    }
+                    reports.push(WorkspaceDocumentDiagnosticReport::Full(
+                        WorkspaceFullDocumentDiagnosticReport {
+                            uri: client_uri.clone(),
+                            version: None,
+                            full_document_diagnostic_report: FullDocumentDiagnosticReport {
+                                result_id: None,
+                                items: Vec::new(),
+                            },
+                        },
+                    ));
+                }
             }
 
             // 分包流式：客户端给了 partialResultToken 就先推块，最终响应留最后一块（协议允许两者并用）。
@@ -969,6 +1028,8 @@ fn dispatch_notification(world: &mut World, note: Notification) {
                     p.text_document.text,
                 );
                 world.cache.invalidate(&doc.uri);
+                // 重新打开的文件可能复用了版本号：旧语义 token 必须按归一键清掉。
+                world.tokens.remove(&crate::lang::index::canon(&doc.uri));
                 world.docs.open(doc.clone());
                 // 索引以**缓冲区**为准：打开即并入，别的文件查引用/改名不会看到磁盘旧位置。
                 refresh_index_for(world, &doc);
@@ -1012,16 +1073,20 @@ fn dispatch_notification(world: &mut World, note: Notification) {
                 let uri = p.text_document.uri;
                 world.docs.close(&uri);
                 world.cache.invalidate(&uri);
-                world.tokens.remove(&uri);
+                world.tokens.remove(&crate::lang::index::canon(&uri));
                 world.dirty.remove(&uri);
+                // 关闭后这个文件不再由缓冲区代表：索引必须切回磁盘上的内容，
+                // 否则未保存的 #FUNCTION/变量声明会继续影响其它文件。
+                restore_index_from_disk(world, &uri);
                 publish_diagnostics(world, uri, Vec::new());
             }
         }
         "workspace/didChangeWatchedFiles" => {
             // 分两类处理：
-            // - 改了「项目上下文」（CSV / *.erh / emuera.config）⇒ 重载 host + 全量重建；
-            // - 改了普通 ERB/ERH ⇒ 只重扫那几个文件（旧实现一律全量重建：4,517 文件 3.28 s，
-            //   而扩展把 **/*.{erb,erh,erd,csv} 都挂在 watcher 上，等于每次保存都全量重来）。
+            // - 改了「项目上下文」（CSV / *.erh / *.erd / emuera.config）⇒ 重载 host + 全量重建；
+            //   `.erd` 是用户变量关键字表（补全/悬停的数据源），当普通 ERB 重扫会污染符号索引且
+            //   关键字表不刷新，所以必须走上下文重载。
+            // - 改了普通 ERB ⇒ 只重扫那几个文件（旧实现一律全量重建：4,517 文件 3.28 s）。
             let Some(root) = world.root.clone() else { return };
             let params: Option<lsp_types::DidChangeWatchedFilesParams> =
                 serde_json::from_value(note.params.clone()).ok();
@@ -1038,7 +1103,10 @@ fn dispatch_notification(world: &mut World, note: Notification) {
                             .and_then(|s| s.to_str())
                             .unwrap_or("")
                             .to_ascii_lowercase();
-                        n.ends_with(".erh") || n.ends_with(".csv") || n == "emuera.config"
+                        n.ends_with(".erh")
+                            || n.ends_with(".csv")
+                            || n.ends_with(".erd")
+                            || n == "emuera.config"
                     })
                     .unwrap_or(false);
                 if ctx_file {
@@ -1089,6 +1157,29 @@ fn refresh_index_for(world: &mut World, doc: &Document) {
     world.index.write().unwrap().upsert(doc.uri.clone(), &analysis);
 }
 
+/// 关闭文档后把索引投影切回磁盘内容（不存在则移除；暂时读失败保留最近一次投影）。
+fn restore_index_from_disk(world: &mut World, uri: &Url) {
+    let key = crate::lang::index::canon(uri);
+    let Ok(path) = uri.to_file_path() else {
+        // untitled / 非 file URI 没有磁盘来源，关闭后不能继续留在索引里。
+        world.index.write().unwrap().remove(&key);
+        return;
+    };
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let text = erbcc_lang::logical::decode_bytes(&bytes);
+            // 保留客户端拼写：索引内部还用 canon 归一，但回包继续用客户端 URI。
+            let doc = Document::new(uri.clone(), 0, "erb".into(), text);
+            world.cache.invalidate(&key);
+            refresh_index_for(world, &doc);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            world.index.write().unwrap().remove(&key);
+        }
+        Err(_) => {}
+    }
+}
+
 /// 单个被监视文件的变化：已删除 ⇒ 从索引摘掉；否则重读磁盘并只更新这一个文件。
 ///
 /// 打开中的文档以缓冲区为准（磁盘变化不覆盖用户的未保存内容）。
@@ -1104,7 +1195,7 @@ fn apply_watched_file(world: &mut World, uri: &Url, typ: u32) {
     let Ok(path) = uri.to_file_path() else { return };
     let Ok(bytes) = std::fs::read(&path) else { return };
     let text = erbcc_lang::logical::decode_bytes(&bytes);
-    let doc = Document::new(key, 0, "erb".into(), text);
+    let doc = Document::new(uri.clone(), 0, "erb".into(), text);
     refresh_index_for(world, &doc);
 }
 
@@ -1177,17 +1268,27 @@ fn flush_diagnostics(world: &mut World) {
 /// 一份文档的诊断快照：`(result_id, 版本, 诊断项)`。
 ///
 /// `textDocument/diagnostic` 与 `workspace/diagnostic` **共用**这一个入口 —— 两处各算一套的话，
-/// 「工作区诊断」和「单文档诊断」迟早给出不同结果。`result_id` 由 `版本:方法表代际:上下文代际`
-/// 构成，客户端把它回传，内容没变就只回 `Unchanged`（省掉整份 items 的序列化）。
+/// 「工作区诊断」和「单文档诊断」迟早给出不同结果。`result_id` 由
+/// `版本:语义代际:内容指纹` 构成，客户端把它回传，内容没变就只回 `Unchanged`
+/// （省掉整份 items 的序列化）。
 struct Pulled {
-    version: i32,
+    /// 打开文档的同步版本；已关闭文件没有 LSP 版本，协议允许且应为 `None`。
+    version: Option<i32>,
     result_id: String,
     items: Vec<lsp_types::Diagnostic>,
 }
 
+fn diagnostic_result_id(doc: &Document, epoch: u64) -> String {
+    // 版本号不是内容判据：关闭文件版本恒为 0，重开也可能复用版本号。结果 ID 必须带内容指纹，
+    // 否则磁盘/缓冲区内容已变、但 version × epoch 没变时，客户端会收到 `unchanged` 而保留旧诊断。
+    format!("{}:{}:{:x}", doc.version, epoch, doc.fingerprint)
+}
+
 fn pull_diagnostics(world: &mut World, uri: &Url) -> Option<Pulled> {
-    // 打开中的文档以**缓冲区**为准；已关闭的文件以磁盘为准（读一次，进 byte-budget 缓存）。
-    let doc = match world.docs.get(uri).cloned() {
+    // 打开中的文档以**缓冲区**为准；已关闭的文件以磁盘为准。
+    let open = world.docs.get(uri).cloned();
+    let version = open.as_ref().map(|d| d.version);
+    let doc = match open {
         Some(d) => d,
         None => {
             let path = uri.to_file_path().ok()?;
@@ -1204,8 +1305,8 @@ fn pull_diagnostics(world: &mut World, uri: &Url) -> Option<Pulled> {
         )
     };
     Some(Pulled {
-        version: doc.version,
-        result_id: format!("{}:{}", doc.version, epoch),
+        version,
+        result_id: diagnostic_result_id(&doc, epoch),
         items: diagnostics_of(&doc, &analysis),
     })
 }

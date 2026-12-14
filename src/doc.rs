@@ -10,9 +10,18 @@
 //! 两者混用的话，`file:///c%3A/…` 与 `file:///C:/…` 会被当成两个文档。
 
 use lsp_types::{TextDocumentContentChangeEvent, Url};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
+use std::hash::Hasher;
 
 use crate::text::LineIndex;
+
+/// 内容指纹。版本号只在同一个打开会话里单调；已关闭文件从磁盘读出的文档版本恒为 0，
+/// 重新打开也可能复用版本号。缓存与 `resultId` 因此还要看内容本身。
+pub fn content_fingerprint(text: &str) -> u64 {
+    let mut h = FxHasher::default();
+    h.write(text.as_bytes());
+    h.finish()
+}
 
 /// 一个打开中的文档。
 #[derive(Clone, Debug)]
@@ -23,6 +32,8 @@ pub struct Document {
     pub language_id: String,
     pub text: String,
     pub index: LineIndex,
+    /// 内容指纹（不看版本号、不看 URI 拼写）。
+    pub fingerprint: u64,
 }
 
 /// 一批变更的应用结果（越界 range / 版本回退都要能看见，不再静默吞）。
@@ -38,7 +49,8 @@ pub struct ApplyStats {
 impl Document {
     pub fn new(uri: Url, version: i32, language_id: String, text: String) -> Self {
         let index = LineIndex::new(&text);
-        Self { uri, version, language_id, text, index }
+        let fingerprint = content_fingerprint(&text);
+        Self { uri, version, language_id, text, index, fingerprint }
     }
 
     pub fn line(&self, line: u32) -> Option<&str> {
@@ -71,6 +83,9 @@ impl Document {
         // 版本号只前进：回退说明客户端与本文档不同步，保留大者以便缓存键与去抖判断不打架。
         if version > self.version {
             self.version = version;
+        }
+        if stats.applied > 0 {
+            self.fingerprint = content_fingerprint(&self.text);
         }
         stats
     }
@@ -194,6 +209,23 @@ mod tests {
         );
         assert_eq!(d.line(0), Some("brand"));
         assert_eq!(d.line(1), Some("new"));
+    }
+
+    #[test]
+    fn fingerprint_tracks_content_independently_of_version() {
+        let mut d = Document::new(
+            Url::parse("file:///a.erb").unwrap(),
+            1,
+            "erb".into(),
+            "@A\n".to_string(),
+        );
+        let before = d.fingerprint;
+        // 版本号回退/相同不代表内容没变：缓存不能只认版本号。
+        d.apply(1, &[change(0, 0, 0, 1, "B")]);
+        assert_ne!(d.fingerprint, before);
+        assert_eq!(d.text, "BA\n");
+        let again = content_fingerprint(&d.text);
+        assert_eq!(again, d.fingerprint, "同一内容指纹必须稳定");
     }
 
     #[test]

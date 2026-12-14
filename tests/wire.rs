@@ -948,6 +948,256 @@ fn document_diagnostic_result_id_round_trips() {
     assert_eq!(second["result"]["kind"].as_str(), Some("unchanged"), "{second}");
 }
 
+fn wait_index_ready(c: &mut Client) {
+    c.expect = Some("window/logMessage 索引就绪".into());
+    c.wait_for(|m| {
+        m.get("method").and_then(|x| x.as_str()) == Some("window/logMessage")
+            && m["params"]["message"]
+                .as_str()
+                .map(|s| s.contains("索引就绪"))
+                .unwrap_or(false)
+    });
+}
+
+/// 语义高亮 delta 必须验证客户端回传的 `previousResultId`。客户端跳过一次响应时，
+/// 服务端缓存已经前进；再拿旧 resultId 请求 delta 只能回整篇，不能拼一份错基线的 edits。
+#[test]
+fn semantic_delta_with_stale_previous_id_returns_full_tokens() {
+    let mut c = Client::spawn();
+    let root = temp_root("delta-stale");
+    c.initialize_with(Some(file_uri(&root, "x.ERB")), json!({ "debounceMs": 5000 }));
+    let uri = file_uri(&root, "delta-stale.ERB");
+    let v1 = "@F\nPRINTL 一行\nRETURN\n";
+    c.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "erb", "version": 1, "text": v1}}),
+    );
+    let _ = c.wait_for(|m| {
+        m.get("method").and_then(|x| x.as_str()) == Some("textDocument/publishDiagnostics")
+    });
+    let a = c.request("textDocument/semanticTokens/full", json!({"textDocument": {"uri": uri}}));
+    let rid1 = a["result"]["resultId"].as_str().unwrap_or_default().to_string();
+    assert!(!rid1.is_empty(), "{a}");
+
+    let v2 = format!("@F\nPRINTL 第二行\n{v1}");
+    c.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": v2}]}),
+    );
+    let b = c.request("textDocument/semanticTokens/full", json!({"textDocument": {"uri": uri}}));
+    let rid2 = b["result"]["resultId"].as_str().unwrap_or_default().to_string();
+    assert_ne!(rid1, rid2, "内容变化后 resultId 必须变化：{b}");
+
+    let v3 = format!("@F\nPRINTL 第三行\n{v2}");
+    c.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": uri, "version": 3}, "contentChanges": [{"text": v3}]}),
+    );
+    // 客户端声称自己还拿着 rid1，而服务端缓存已经是 rid2。
+    let stale = c.request(
+        "textDocument/semanticTokens/full/delta",
+        json!({"textDocument": {"uri": uri}, "previousResultId": rid1}),
+    );
+    let got = flat_tokens(&stale["result"]);
+    assert!(
+        stale["result"]["data"].is_array(),
+        "旧 previousResultId 必须回整篇 Tokens，不能回相对缓存 rid2 的 edits：{stale}"
+    );
+    assert!(stale["result"].get("edits").is_none(), "{stale}");
+    let full = c.request("textDocument/semanticTokens/full", json!({"textDocument": {"uri": uri}}));
+    assert_eq!(got, flat_tokens(&full["result"]), "整篇必须与当前全文一致");
+}
+
+/// 关闭后重开可能复用版本号；token 缓存按归一键清除，不能在另一份内容上回放旧着色。
+#[test]
+fn reopen_document_does_not_reuse_stale_semantic_tokens() {
+    let root = temp_root("reopen-tokens");
+    let mut c = Client::spawn();
+    c.initialize(Some(file_uri(&root, "x.ERB")));
+    let plain = file_uri(&root, "reopen.ERB");
+    // 百分号编码的 `p` 经 canon（to_file_path → from_file_path）会还原成明文，
+    // 这个拼写差异跨平台成立，用来钉住「按归一键清理」。
+    let uri = plain.replace("reopen.ERB", "reo%70en.ERB");
+    let a = "@F\nPRINTL ALPHA\nRETURN\n";
+    open_doc(&mut c, &uri, a);
+    let ta = c.request("textDocument/semanticTokens/full", json!({"textDocument": {"uri": uri}}));
+    let data_a = flat_tokens(&ta["result"]);
+    assert!(!data_a.is_empty(), "{ta}");
+
+    c.notify("textDocument/didClose", json!({"textDocument": {"uri": uri}}));
+    let b = "PRINTL BETA\n";
+    c.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "erb", "version": 1, "text": b}}),
+    );
+    let tb = c.request("textDocument/semanticTokens/full", json!({"textDocument": {"uri": uri}}));
+    let data_b = flat_tokens(&tb["result"]);
+    assert_ne!(data_b, data_a, "重开后的内容不同，不能命中上一次的 token 缓存：{tb}");
+    assert!(!data_b.is_empty(), "{tb}");
+}
+
+/// 已关闭文件在磁盘上被修好后：分析缓存不能回放旧内容，workspace/diagnostic 也必须
+/// 明确回一份空 full 报告清掉客户端仍保留的旧诊断（只省略报告客户端不会清）。
+#[test]
+fn workspace_diagnostic_clears_closed_file_after_disk_fix() {
+    let bad_src = "{\nPRINT 1\n";
+    let root = make_project("wsdiag-closed", &[("bad.ERB", bad_src)]);
+    let mut c = Client::spawn();
+    c.initialize(Some(file_uri(&root, "x.ERB")));
+    wait_index_ready(&mut c);
+
+    let first = c.request(
+        "workspace/diagnostic",
+        json!({"previousResultIds": [], "identifier": null}),
+    );
+    let items = first["result"]["items"].as_array().cloned().unwrap_or_default();
+    assert_eq!(items.len(), 1, "索引里有诊断的已关闭文件必须被报出：{first}");
+    let report = &items[0];
+    assert_eq!(report["kind"].as_str(), Some("full"), "{report}");
+    assert!(
+        !report["items"].as_array().cloned().unwrap_or_default().is_empty(),
+        "{report}"
+    );
+    assert!(report["version"].is_null(), "已关闭文件不应有 LSP 版本：{report}");
+    let prev_uri = report["uri"].as_str().unwrap().to_string();
+    let prev_id = report["resultId"].as_str().unwrap().to_string();
+    let prev = vec![json!({"uri": prev_uri, "value": prev_id})];
+
+    // 修好磁盘文件并触发 watched-files 增量；旧分析缓存/旧 resultId 会让客户端永远停在 broken。
+    std::fs::write(root.join("ERB").join("bad.ERB"), b"@OK\nRETURN\n")
+        .expect("修好 bad.ERB");
+    let watched_uri = file_uri(&root, "ERB/bad.ERB");
+    c.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": watched_uri, "type": 2}]}),
+    );
+
+    let second = c.request(
+        "workspace/diagnostic",
+        json!({"previousResultIds": prev, "identifier": null}),
+    );
+    let items = second["result"]["items"].as_array().cloned().unwrap_or_default();
+    let cleared = items
+        .iter()
+        .find(|r| r["uri"].as_str() == Some(prev_uri.as_str()))
+        .unwrap_or_else(|| panic!("缺清零报告，客户端旧诊断会残留：{second}"));
+    assert_eq!(cleared["kind"].as_str(), Some("full"), "{cleared}");
+    assert_eq!(
+        cleared["items"].as_array().map(|a| a.len()),
+        Some(0),
+        "修好后必须回空 full 报告：{cleared}"
+    );
+    assert!(
+        cleared.get("resultId").map(|v| v.is_null()).unwrap_or(true),
+        "清空报告不带 resultId，客户端才会停止回传它：{cleared}"
+    );
+}
+
+/// didChange 之后、去抖诊断刷新索引之前，references 仍只能看当前缓冲区，
+/// 不能吐出索引里还没刷掉的旧调用点。
+#[test]
+fn references_before_debounce_flush_use_current_buffer() {
+    let src = "@F\nCALL F\nRETURN\n";
+    let root = make_project("refs-stale", &[("a.ERB", src)]);
+    let mut c = Client::spawn();
+    let uri = file_uri(&root, "ERB/a.ERB");
+    c.initialize_with(
+        Some(file_uri(&root, "x.ERB")),
+        json!({"debounceMs": 5000}),
+    );
+    wait_index_ready(&mut c);
+    open_doc(&mut c, &uri, src);
+    // 去抖尚未到期：缓冲区删掉 CALL F，索引里仍有旧调用。
+    c.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": uri, "version": 2},
+               "contentChanges": [{"text": "@F\nRETURN\n"}]}),
+    );
+    let refs = c.request(
+        "textDocument/references",
+        json!({"textDocument": {"uri": uri},
+               "position": {"line": 0, "character": 1},
+               "context": {"includeDeclaration": false}}),
+    );
+    let arr = refs["result"].as_array().cloned().unwrap_or_default();
+    assert!(arr.is_empty(), "缓冲区里已无调用，返回旧索引位置会改错代码：{refs}");
+}
+
+/// 关闭未保存的修改后，索引必须切回磁盘内容：未保存的 #FUNCTION 改名不能继续影响别的文件。
+#[test]
+fn closing_unsaved_document_restores_index_from_disk() {
+    let disk_b = "#FUNCTION ORIGINAL(a)\n@ORIGINAL(a)\nRETURN a\n";
+    let unsaved_b = "#FUNCTION RENAMED(a)\n@RENAMED(a)\nRETURN a\n";
+    let a_src = "ORIGINAL 1\n";
+    let root = make_project("close-disk", &[("a.ERB", a_src), ("b.ERB", disk_b)]);
+    let mut c = Client::spawn();
+    let a = file_uri(&root, "ERB/a.ERB");
+    let b = file_uri(&root, "ERB/b.ERB");
+    c.initialize(Some(file_uri(&root, "x.ERB")));
+    wait_index_ready(&mut c);
+
+    open_doc(&mut c, &b, unsaved_b);
+    open_doc(&mut c, &a, a_src);
+    let while_open = c.request("textDocument/diagnostic", json!({"textDocument": {"uri": a}}));
+    let n_open = while_open["result"]["items"].as_array().map(|v| v.len()).unwrap_or(0);
+    assert!(n_open > 0, "b 的未保存改名后 ORIGINAL 不再存在：{while_open}");
+
+    // 不给 didSave，直接关闭：磁盘上 b.ERB 仍是 ORIGINAL。
+    c.notify("textDocument/didClose", json!({"textDocument": {"uri": b}}));
+    let after_close = c.request("textDocument/diagnostic", json!({"textDocument": {"uri": a}}));
+    let n_close = after_close["result"]["items"].as_array().map(|v| v.len()).unwrap_or(0);
+    assert_eq!(
+        n_close, 0,
+        "关闭未保存文档后索引应回到磁盘的 ORIGINAL，a.ERB 诊断必须消失：{after_close}"
+    );
+}
+
+/// `.erd` 是关键字表，不是 ERB 源文件：watched-files 变更必须重载项目上下文，
+/// 既刷新 `FAMILY:KEYWORD` 补全，也不能把 ERD 内容当函数塞进符号索引。
+#[test]
+fn erd_change_reloads_context_and_never_pollutes_symbol_index() {
+    let root = make_project("erd-watch", &[("a.ERB", "@MAIN\nRETURN\n")]);
+    let erd_path = root.join("ERB").join("MY_TABLE.ERD");
+    std::fs::write(&erd_path, b"0,OLDKEY\n").expect("write erd");
+    let mut c = Client::spawn();
+    let a = file_uri(&root, "ERB/a.ERB");
+    c.initialize(Some(a.clone()));
+    wait_index_ready(&mut c);
+    open_doc(&mut c, &a, "@MAIN\nPRINTL MY_TABLE:");
+
+    std::fs::write(&erd_path, b"0,NEWKEY\n@NOT_A_FUNCTION\nRETURN\n").expect("update erd");
+    c.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": file_uri(&root, "ERB/MY_TABLE.ERD"), "type": 2}]}),
+    );
+
+    let mut saw_new_keyword = false;
+    for _ in 0..80 {
+        let comp = c.request(
+            "textDocument/completion",
+            json!({"textDocument": {"uri": a}, "position": {"line": 1, "character": 16}}),
+        );
+        let labels: Vec<String> = comp["result"]["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|i| i["label"].as_str().map(|s| s.to_string()))
+            .collect();
+        if labels.iter().any(|l| l == "NEWKEY") {
+            saw_new_keyword = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(saw_new_keyword, "ERD 变更后应当重载关键字表并出现 NEWKEY");
+
+    wait_index_ready(&mut c);
+    let sym = c.request("workspace/symbol", json!({"query": "NOT_A_FUNCTION"}));
+    let hits = sym["result"].as_array().cloned().unwrap_or_default();
+    assert!(hits.is_empty(), "ERD 文件内容绝不能进 ERB 符号索引：{sym}");
+}
+
 /// 变量声明的结构化视图：补全 detail 与悬停都要带上 `#DIM` 家族与修饰符。
 #[test]
 fn variable_completion_and_hover_show_dim_family_and_modifiers() {

@@ -213,11 +213,14 @@ impl LineMap {
         // 单行逻辑行：content 就是该物理行去掉行首空白（与首行 BOM）之后的部分。
         if first == last {
             let phys0 = physical.get(last as usize).map(String::as_str).unwrap_or("");
-            let mut base = lead_ws_len(phys0, full_space, debug_mode).min(phys0.len());
-            // 读取器只对首物理行剥一个 BOM；content 里没有它，所以基准要跨过它。
-            if last == 0 && phys0.starts_with(BOM) {
-                base = (base + BOM.len_utf8()).min(phys0.len());
-            }
+            // 读取器只对首物理行剥一个 BOM；必须先跨过 BOM 再数行首空白，
+            // 否则「BOM + 缩进」会让 lead_ws_len 停在 BOM 上、整行映射降级。
+            let (bom_len, body) = if last == 0 && phys0.starts_with(BOM) {
+                (BOM.len_utf8(), &phys0[BOM.len_utf8()..])
+            } else {
+                (0, phys0)
+            };
+            let base = bom_len + lead_ws_len(body, full_space, debug_mode).min(body.len());
             if phys0.get(base..) == Some(content) {
                 return (single(last, base), true);
             }
@@ -1198,6 +1201,16 @@ mod tests {
         let a = analyze(&host(), &BTreeSet::new(), "t.erb", "\u{3000}\u{3000}@FOO\nRETURN\n");
         let f = a.functions().next().expect("function");
         assert_eq!((f.decl_line, f.col, f.end_col), (0, 3, 6));
+    }
+
+    #[test]
+    fn bom_plus_leading_indent_still_maps_columns() {
+        // 回归：BOM 后的缩进曾让单行映射直接降级，符号列整体错位。
+        let a = analyze(&host(), &BTreeSet::new(), "t.erb", "\u{FEFF}  @FOO\n  RETURN\n");
+        assert_eq!(a.unmapped_lines, 0, "BOM + 缩进不应降级");
+        let f = a.functions().next().expect("function");
+        // 列按编辑器文本（BOM 占 1 个 UTF-16 单元）+ 两个空格 + 标签的 `@` 计。
+        assert_eq!((f.decl_line, f.col, f.end_col), (0, 4, 7), "{f:?}");
     }
 
     #[test]

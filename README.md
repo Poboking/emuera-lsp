@@ -14,7 +14,8 @@ Emuera ERB 的语言服务器。
 ## 功能
 
 - **诊断**：`{}` 连续块与 `[IF]/[SKIPSTART]` 预处理、BOM 与 Shift-JIS、FORM 串未闭合、同文件重复 `@` 定义；
-  支持 push 与 pull，pull 带 `resultId`（未变只回 `unchanged`），并支持工作区级 `workspace/diagnostic`
+  支持 push 与 pull，pull 的 `resultId` 含内容指纹与两代际（未变只回 `unchanged`），并支持工作区级
+  `workspace/diagnostic`（已修好/删除的已关闭文件会明确回空 full 报告清掉客户端旧诊断）
 - **补全**：语句位、表达式位、`#` 指令、`@` 函数、`FAMILY:` 关键字（CSV/ERD 表）
 - **导航**：跨文件定义跳转、引用、重命名、文档符号、工作区符号、调用层级（谁在调我 / 我调了谁）
 - **悬停与签名帮助**：内建函数返回型与参数个数、用户函数原型形参、CSV 关键字下标
@@ -104,12 +105,15 @@ emuera-lsp --doctor [根]     # 项目根 / 源文件数 / 装载耗时 / 宏表
    拼接式与读取器自己的 `sb` + `skip_ws_fast` 逐字对齐 —— 不再「向前扫找 `{` 再后缀校验」。
    `FileAnalysis::unmapped_lines` 是这条折算的「降级计数」，语料闸断言它为 0。
 2. **一个文件的位置只有一个来源**：当前文档 = 缓冲区，其它文件 = 索引（该文件最近一次分析）。
-   索引在 didOpen / didSave / 每次去抖诊断后都从缓冲区刷新，因此不会出现「索引行号 + 缓冲区文本」
-   混算 —— 那会让未保存编辑后的改名写坏文件。
+   索引在 didOpen / didSave / 每次去抖诊断后都从缓冲区刷新；didClose 不保存时切回磁盘内容。
+   因此不会出现「索引行号 + 缓冲区文本」混算 —— 那会让未保存编辑后的改名写坏文件。
 3. **索引键唯一**：所有 map 键都是归一 URI（Windows 盘符小写、`%3A` ↔ `:`）。回包用客户端拼写。
-4. **缓存键看内容，不看规模**：分析缓存与语义高亮的键是 `索引方法表代际 × 项目上下文代际`。
-   改名（集合变了、个数没变）会推进代际；改 `_Rename.csv` / `*.erh` / `emuera.config` 会重载
-   `LangHost` 并推进代际 —— 两者都不需要重启进程。
+   语义高亮缓存的清理/命中同样按归一键；`%70` 之类的客户端拼写与 canon 必须共享一条记录。
+4. **缓存键看内容，不看规模**：分析缓存与语义高亮的键是 `文档版本 × 内容指纹 × 索引方法表代际
+   × 项目上下文代际`。已关闭文件版本恒为 0，重新打开也可能复用版本号，所以内容指纹必带；
+   pull 诊断的 `resultId` 同样含内容指纹。改名（集合变了、个数没变）或改 `*.erd`（关键字表）
+   会推进代际；改 `_Rename.csv` / `*.erh` / `*.csv` / `*.erd` / `emuera.config` 会重载
+   `LangHost` 并全量重建 —— 都不需要重启进程。`.erd` 只进关键字表，绝不作为 ERB 源文件进符号索引。
 
 ## 性能
 
@@ -135,6 +139,9 @@ cargo test -p emuera-lsp                                        # 单测 + 线�
 cargo test -p erbcc-lang -- --skip erbcc_version_reads_from_core_vm_source
 ERATW_GAMEDIR=<游戏根> cargo test -p emuera-lsp --test corpus   # 真语料双闸：0 诊断 + 位置模型不降级
 python tests/audit.py target/release/emuera-lsp <游戏根>         # 真语料 37 项操作审计
+
+本机当前读数（4,517 文件语料）：`cargo test` = **107 lib + 27 wire + 2 corpus + 2 dim_parity**，
+`audit.py` = **37/37**。
 
 # 声明面与上游对拍（把编译期真口径当 oracle，而不是自己写测试自证）
 <上游>/tools/erbcc-rs/target/release/dim-dump <游戏根>/ERB --out target/dims.tsv

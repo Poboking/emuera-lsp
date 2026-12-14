@@ -178,10 +178,15 @@ pub fn references(ctx: &Ctx, pos: Position, include_declaration: bool) -> Vec<Lo
         }
     }
 
+    let cur_key = crate::lang::index::canon(&ctx.doc.uri);
     for (uri, c) in ctx.index.references(&up) {
+        // 当前文档以缓冲区为准：索引可能还没被去抖刷新，留着旧行号/已删除的调用。
+        if crate::lang::index::canon(&uri) == cur_key {
+            continue;
+        }
         push(out_uri(ctx, &uri), call_range(&c), &mut out);
     }
-    // 当前文档里索引还没收录的引用（刚打开 / 刚改过）—— 与索引位置去重
+    // 当前文档里的引用（刚打开 / 刚改过）—— 与索引位置去重
     for c in calls_of_file(ctx, &ctx.doc.uri.clone()) {
         if c.name.to_ascii_uppercase() == up {
             push(ctx.doc.uri.clone(), call_range(&c), &mut out);
@@ -480,11 +485,13 @@ pub fn folding_ranges(ctx: &Ctx) -> Vec<FoldingRange> {
     }
 
     if let Some(s) = comment_start {
+        // 走到这里说明注释块一直延续到文件最后一行（没有末尾空行来闭合它），
+        // 末行就是 count - 1；旧实现按「末尾空行」减了两次，没换行的文件会漏掉最后一行。
         if count > s + 1 {
             out.push(FoldingRange {
                 start_line: s,
                 start_character: None,
-                end_line: count - 2,
+                end_line: count - 1,
                 end_character: None,
                 kind: Some(FoldingRangeKind::Comment),
                 collapsed_text: None,
@@ -735,4 +742,29 @@ pub fn code_lenses(ctx: &Ctx) -> Vec<CodeLens> {
         out.push(CodeLens { range, command: cmd, data: None });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc::Document;
+    use crate::lang::index::SymbolIndex;
+    use crate::lang::lex::analyze;
+    use crate::lang::LangHost;
+
+    #[test]
+    fn comment_fold_without_trailing_newline_reaches_last_line() {
+        let text = "; comment 1\n; comment 2\n@F\nRETURN\n; eof comment 1\n; eof comment 2";
+        let host = LangHost::without_project();
+        let index = SymbolIndex::empty();
+        let doc = Document::new(Url::parse("file:///t.erb").unwrap(), 1, "erb".into(), text.to_string());
+        let a = analyze(&host, index.user_methods(), "t.erb", text);
+        let ctx = Ctx::new(&host, &index, &doc, &a);
+        let folds = folding_ranges(&ctx);
+        let eof = folds
+            .iter()
+            .find(|f| f.kind == Some(FoldingRangeKind::Comment) && f.start_line == 4)
+            .unwrap_or_else(|| panic!("缺少 EOF 注释块折叠：{folds:?}"));
+        assert_eq!(eof.end_line, 5, "最后一行注释不能丢：{folds:?}");
+    }
 }
