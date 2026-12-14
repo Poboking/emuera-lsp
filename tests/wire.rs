@@ -420,6 +420,82 @@ fn workspace_symbol_streams_partial_results() {
     assert_eq!(resp["result"].as_array().map(|a| a.len()), Some(0), "最终响应留空：{resp}");
 }
 
+/// 把 delta 的 edits 应用到扁平 u32 数组上（客户端侧的拼接逻辑，测试里模拟一遍）。
+fn apply_token_edits(flat: &mut Vec<i64>, edits: &[Value]) {
+    for e in edits.iter().rev() {
+        let start = e["start"].as_i64().unwrap_or(0) as usize;
+        let del = e["deleteCount"].as_i64().unwrap_or(0) as usize;
+        let data: Vec<i64> = e["data"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_i64()).collect())
+            .unwrap_or_default();
+        flat.splice(start..start + del, data);
+    }
+}
+
+fn flat_tokens(v: &Value) -> Vec<i64> {
+    v["data"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default()
+}
+
+#[test]
+fn semantic_delta_splices_back_to_full() {
+    let mut c = Client::spawn();
+    let root = temp_root("delta");
+    c.initialize_with(Some(file_uri(&root, "x.ERB")), json!({ "debounceMs": 20 }));
+    let uri = file_uri(&root, "delta.ERB");
+    let mut text = String::new();
+    for i in 0..40 {
+        text.push_str(&format!("@FN_{i:02}\nPRINTFORML 第 {i} 行\nRETURN\n"));
+    }
+    c.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "erb", "version": 1, "text": text}}),
+    );
+    let _ = c.wait_for(|m| {
+        m.get("method").and_then(|x| x.as_str()) == Some("textDocument/publishDiagnostics")
+    });
+
+    let full1 = c.request("textDocument/semanticTokens/full", json!({"textDocument": {"uri": uri}}));
+    let rid = full1["result"]["resultId"].as_str().unwrap_or_default().to_string();
+    assert!(!rid.is_empty(), "{full1}");
+    let mut spliced = flat_tokens(&full1["result"]);
+    assert!(spliced.len() > 500, "样本太小：{}", spliced.len());
+
+    // 插一行：只影响该行的 token
+    let mut changed = String::from("@FN_NEW\nRETURN\n");
+    changed.push_str(&text);
+    c.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": {"uri": uri, "version": 2},
+            "contentChanges": [{ "text": changed }]
+        }),
+    );
+    let _ = c.wait_for(|m| {
+        m.get("method").and_then(|x| x.as_str()) == Some("textDocument/publishDiagnostics")
+    });
+
+    let delta = c.request(
+        "textDocument/semanticTokens/full/delta",
+        json!({"textDocument": {"uri": uri}, "previousResultId": rid}),
+    );
+    let edits = delta["result"]["edits"].as_array().cloned().unwrap_or_default();
+    assert_eq!(edits.len(), 1, "应为一条编辑：{delta}");
+    let edited_ints: usize = edits
+        .iter()
+        .map(|e| e["data"].as_array().map(|a| a.len()).unwrap_or(0))
+        .sum();
+    apply_token_edits(&mut spliced, &edits);
+
+    let full2 = c.request("textDocument/semanticTokens/full", json!({"textDocument": {"uri": uri}}));
+    let expected = flat_tokens(&full2["result"]);
+    assert_eq!(spliced, expected, "delta 拼接结果必须与整篇一致");
+    assert!(
+        edited_ints < expected.len(),
+        "增量应远小于整篇：编辑 {edited_ints} / 整篇 {}",
+        expected.len()
+    );
+}
 #[test]
 fn incremental_change_replaces_diagnostics() {
     let mut c = Client::spawn();

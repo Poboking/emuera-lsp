@@ -320,3 +320,85 @@ mod tests {
         assert_eq!(data[0].token_modifiers_bitset & M_DECLARATION, M_DECLARATION);
     }
 }
+/// 两篇语义 token 序列的增量：按**整个 token**取公共前缀/后缀，中间那段整体替换。
+///
+/// 为什么值得做：52,709 行文件的整篇编码是 643,750 个 token（响应体约 10 MB）。改一行通常只影响
+/// 几个 token —— 回一条 `edits` 就把「整篇重传」降到几百字节。协议里 edits 是对**扁平 u32 数组**
+/// 的替换，`start` / `delete_count` 以 u32 计（一个 token = 5 个 u32）。
+///
+/// 后缀 token 的 `deltaLine` 是相对它前一个 token 的，而那个 token 在拼接结果里位置不变
+/// （前缀 + 插入段 + 后缀），所以直接搬运后缀是安全的。
+pub fn delta_edits(
+    old: &[lsp_types::SemanticToken],
+    new: &[lsp_types::SemanticToken],
+) -> Vec<lsp_types::SemanticTokensEdit> {
+    if old == new {
+        return Vec::new();
+    }
+    let max = old.len().min(new.len());
+    let mut prefix = 0;
+    while prefix < max && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < max - prefix && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    let removed = old.len() - prefix - suffix;
+    let inserted: Vec<lsp_types::SemanticToken> = new[prefix..new.len() - suffix].to_vec();
+    vec![lsp_types::SemanticTokensEdit {
+        start: (prefix as u32) * 5,
+        delete_count: (removed as u32) * 5,
+        data: Some(inserted),
+    }]
+}
+
+#[cfg(test)]
+mod delta_tests {
+    use super::delta_edits;
+    use lsp_types::SemanticToken;
+
+    fn tk(line: u32, start: u32, len: u32) -> SemanticToken {
+        SemanticToken { delta_line: line, delta_start: start, length: len, token_type: 1, token_modifiers_bitset: 0 }
+    }
+
+    #[test]
+    fn identical_sequences_yield_no_edit() {
+        let a = vec![tk(0, 1, 3), tk(1, 2, 4)];
+        assert!(delta_edits(&a, &a).is_empty());
+    }
+
+    #[test]
+    fn middle_change_is_one_edit_in_u32_units() {
+        let old = vec![tk(0, 1, 3), tk(1, 2, 4), tk(1, 3, 5)];
+        let new = vec![tk(0, 1, 3), tk(1, 9, 4), tk(1, 3, 5)];
+        let edits = delta_edits(&old, &new);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].start, 5, "跳过公共前缀 1 个 token = 5 个 u32");
+        assert_eq!(edits[0].delete_count, 5, "只替换中间 1 个 token");
+        assert_eq!(edits[0].data.as_ref().map(|d| d.len()), Some(1));
+    }
+
+    #[test]
+    fn pure_insert_and_delete() {
+        let base = vec![tk(0, 1, 3), tk(1, 2, 4)];
+        let longer = vec![tk(0, 1, 3), tk(1, 2, 4), tk(1, 5, 6)];
+        let ins = delta_edits(&base, &longer);
+        assert_eq!(ins.len(), 1);
+        assert_eq!((ins[0].start, ins[0].delete_count), (10, 0), "尾部追加 ⇒ 零删除");
+        assert_eq!(ins[0].data.as_ref().map(|d| d.len()), Some(1));
+
+        let del = delta_edits(&longer, &base);
+        assert_eq!((del[0].start, del[0].delete_count), (10, 5), "尾部删除 1 个 token");
+        assert_eq!(del[0].data.as_ref().map(|d| d.len()), Some(0));
+    }
+
+    #[test]
+    fn full_replacement_when_nothing_in_common() {
+        let old = vec![tk(0, 1, 3)];
+        let new = vec![tk(7, 8, 9)];
+        let edits = delta_edits(&old, &new);
+        assert_eq!((edits[0].start, edits[0].delete_count), (0, 5));
+        assert_eq!(edits[0].data.as_ref().map(|d| d.len()), Some(1));
+    }
+}

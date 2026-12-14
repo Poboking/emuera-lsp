@@ -691,21 +691,35 @@ fn dispatch_request(world: &mut World, method: &str, params: serde_json::Value) 
                     }));
                 }
             }
-            // 否则回整篇（协议允许 delta 请求返回 full 结果），并刷新缓存。
+            // 有旧数据 ⇒ 算真正的增量（公共前缀/后缀 + 中间整体替换），客户端拼一下就是整篇。
+            // 没有旧数据（首次请求、或缓存被清）⇒ 回整篇，协议允许。
             let id = format!("{}:{}", doc.version, epoch);
+            let previous = world.tokens.get(&key).map(|e| e.data.clone());
             let ctx = Ctx::new(&world.host, &index, &doc, &analysis);
             let tokens = semantic::full_with_id(&ctx, id.clone());
             drop(index);
+            let edits = previous
+                .as_deref()
+                .map(|old| semantic::delta_edits(old, &tokens.data))
+                .filter(|e| !e.is_empty());
             world.tokens.insert(
                 key,
                 TokenCache {
                     version: doc.version,
                     epoch,
-                    id,
+                    id: id.clone(),
                     data: Arc::new(tokens.data.clone()),
                 },
             );
-            to_value(SemanticTokensFullDeltaResult::Tokens(tokens))
+            match edits {
+                Some(edits) => {
+                    to_value(SemanticTokensFullDeltaResult::TokensDelta(SemanticTokensDelta {
+                        result_id: Some(id),
+                        edits,
+                    }))
+                }
+                None => to_value(SemanticTokensFullDeltaResult::Tokens(tokens)),
+            }
         }
         "textDocument/diagnostic" => {
             let p: DocumentDiagnosticParams = parse(params)?;

@@ -8,11 +8,16 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # 线协议测试要起真进程；串行跑避免互相抢端口/超时，也让挂起点可定位。
+  RUST_TEST_THREADS: "1"
 
 jobs:
   test:
     name: 单测 + 线协议 + release 构建
     runs-on: ubuntu-latest
+    # 兜底：历史上出现过 Actions 侧把这一步挂住 11 小时不结束的情况（同一步正常 40–60 s）。
+    # 超时后 fail 比静默挂着强。
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -26,14 +31,21 @@ jobs:
       # 上游自测里有一条断言的是**上游仓目录布局**（`erbcc_version_reads_from_core_vm_source`
       # 要找 `core-vm` 标记文件），抽取后不适用 ⇒ 显式跳过并在这里留痕，而不是删测试。
       - name: 语言前端自测（erbcc-lang）
+        timeout-minutes: 8
         run: cargo test -p erbcc-lang -- --skip erbcc_version_reads_from_core_vm_source
 
-      # 语言服务：判据层单测 + 线协议集成（真进程、真 Content-Length 帧）。
+      # 判据层单测与线协议分开跑：万一某一段挂住，步骤名就能指出是哪一段。
       # tests/corpus.rs 的语料回归闸需要 ERATW_GAMEDIR（真实游戏语料），CI 无此数据 ⇒ 自动跳过。
-      - name: 语言服务单测 + 线协议
-        run: cargo test -p emuera-lsp
+      - name: 语言服务单测
+        timeout-minutes: 8
+        run: cargo test -p emuera-lsp --lib
+
+      - name: 线协议集成
+        timeout-minutes: 8
+        run: cargo test -p emuera-lsp --test wire --test corpus
 
       - name: release 构建
+        timeout-minutes: 10
         run: cargo build --release
 
       - name: 上传二进制

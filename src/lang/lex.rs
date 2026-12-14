@@ -208,6 +208,23 @@ impl LineMap {
         (single(0), false)
     }
 
+    /// 该逻辑行覆盖的物理行闭区间：单行 `(n, n)`；`{}` 块 `(首行, 末行)`。
+    ///
+    /// 只在测试里用（与上游 `phys_span` 对拍），故 `cfg(test)`。
+    #[cfg(test)]
+    ///
+    /// 用来与上游 `LogicalLine.phys_span` 对拍：两边算的是同一件事，谁漂了都该立刻红
+    /// （见 `line_map_span_matches_upstream_phys_span`）。
+    fn phys_span(&self) -> (u32, u32) {
+        match &self.kind {
+            LineMapKind::Single { line, .. } => (*line, *line),
+            LineMapKind::Segments(segs) => match (segs.first(), segs.last()) {
+                (Some(a), Some(b)) => (a.phys, b.phys),
+                _ => (0, 0),
+            },
+        }
+    }
+
     /// content 内字节 offset → (物理行, UTF-16 列)。offset 越界按 content 长度处理。
     fn pos(&self, physical: &[String], off: usize) -> (u32, u32) {
         let off = off.min(self.len);
@@ -1284,6 +1301,70 @@ mod tests {
         let c = a.calls.iter().find(|c| c.name == "MY_ADD").expect("call");
         assert_eq!((c.line, c.col, c.end_col), (2, 0, 6));
         assert_eq!(c.argc, 2);
+    }
+
+    /// 与上游 `LogicalLine.phys_span` 对拍：我们自己的 `LineMap` 折出来的物理行区间，
+    /// 必须和读取器现场记的一致。谁漂了都立刻红（这是「位置模型」唯一的跨实现校验）。
+    ///
+    /// 需要真语料（`ERATW_GAMEDIR`）；没设就跳过 —— CI 上没有语料，别把「跳过」当绿。
+    #[test]
+    fn line_map_span_matches_upstream_phys_span() {
+        let Ok(root) = std::env::var("ERATW_GAMEDIR") else {
+            eprintln!("跳过 line_map_span_matches_upstream_phys_span：未设 ERATW_GAMEDIR");
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let host = LangHost::with_project(&root);
+        let files = crate::lang::index::collect_sources(&root.join("ERB"));
+        let step = (files.len() / 150).max(1);
+        let full_space = host.project.lexer.system_allow_full_space;
+        let debug_mode = host.project.lexer.debug_mode;
+        let joiner: String = host.project.lexer.replace_continuation_br.replace('"', "");
+        let mut checked = 0usize;
+        let mut blocks = 0usize;
+        for p in files.iter().step_by(step) {
+            let Ok(bytes) = std::fs::read(p) else { continue };
+            let text = erbcc_lang::logical::decode_bytes(&bytes);
+            let physical = erbcc_lang::logical::split_lines(&text);
+            let mut reader = LogicalLineReader::with_config(
+                erbcc_lang::logical::split_lines(&text),
+                &p.to_string_lossy(),
+                host.project.lexer.clone(),
+                host.macros().to_vec(),
+            );
+            while let Ok(Some(line)) = reader.read_logical_line() {
+                let line_no = line.line_no.max(0) as u32;
+                let (map, resolved) =
+                    LineMap::build(&physical, line_no, &line.content, full_space, debug_mode, &joiner);
+                if !resolved {
+                    continue;
+                }
+                let ours = map.phys_span();
+                let theirs = (line.phys_span.0.max(0) as u32, line.phys_span.1.max(0) as u32);
+                // 两套口径的确定关系（实测确认，不是猜）：
+                //  - 单行逻辑行：两边都是 (n, n)；
+                //  - `{}` 连续块：上游 `phys_span` 含 `{` 与 `}` 两行，我们只覆盖**内容行**，
+                //    即 ours = (theirs.0 + 1, theirs.1 - 1)。
+                let expected = if ours.0 == ours.1 {
+                    theirs
+                } else {
+                    (theirs.0 + 1, theirs.1.saturating_sub(1))
+                };
+                assert_eq!(
+                    ours,
+                    expected,
+                    "{} line_no={line_no} 上游={theirs:?} 内容前缀={:?}",
+                    p.display(),
+                    line.content.chars().take(40).collect::<String>()
+                );
+                checked += 1;
+                if ours.0 != ours.1 {
+                    blocks += 1;
+                }
+            }
+        }
+        assert!(checked > 1_000, "样本太少：{checked} 条逻辑行");
+        eprintln!("对拍 {checked} 条逻辑行，其中 {blocks} 条来自连续块");
     }
 
     #[test]
