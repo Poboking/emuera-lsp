@@ -67,7 +67,10 @@ impl LineIndex {
         let byte = byte.min(text.len() as u32);
         let line = self.line_of(byte);
         let start = self.line_start(line).unwrap_or(0) as usize;
-        let head = text.get(start..byte as usize).unwrap_or("");
+        // 字节偏移可能落在多字节字符中间（逻辑行合并/外部调用）；先向下夹到字符边界，
+        // 与 byte_to_utf16_col / clamp_boundary 同口径，不能靠 get().unwrap_or("") 静默归零。
+        let end = clamp_boundary(text, byte as usize);
+        let head = text.get(start..end).unwrap_or("");
         Position { line, character: utf16_len(head) }
     }
 
@@ -272,6 +275,22 @@ mod tests {
         assert!(r.start.character <= r.end.character, "{r:?}");
         // 越界：夹到行尾
         assert_eq!(byte_to_utf16_col(line, 9999), utf16_len(line));
+    }
+
+    #[test]
+    fn position_inside_multibyte_character_clamps_to_boundary() {
+        let t = "a\u{3000}b";
+        let idx = LineIndex::new(t);
+        assert_eq!(idx.position(t, 0), Position { line: 0, character: 0 });
+        assert_eq!(idx.position(t, 1), Position { line: 0, character: 1 });
+        for b in 2..=3 {
+            assert_eq!(
+                idx.position(t, b),
+                Position { line: 0, character: 1 },
+                "字节偏移 {b} 落在全角空格中间，应向下夹到字符边界（列 1）而非静默归零"
+            );
+        }
+        assert_eq!(idx.position(t, 4), Position { line: 0, character: 2 });
     }
 
     #[test]
