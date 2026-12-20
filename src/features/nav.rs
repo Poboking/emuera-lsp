@@ -502,14 +502,17 @@ pub fn folding_ranges(ctx: &Ctx) -> Vec<FoldingRange> {
         close_func(&mut out, start, &name, count.saturating_sub(1));
     }
     if let Some(s) = skip_start {
-        out.push(FoldingRange {
-            start_line: s,
-            start_character: None,
-            end_line: count.saturating_sub(1),
-            end_character: None,
-            kind: Some(FoldingRangeKind::Region),
-            collapsed_text: Some("[SKIPSTART]".into()),
-        });
+        // 与注释块 EOF 分支同口径：单行 skip 块（skip_start 在末行）不产出 start==end 的退化折叠。
+        if count > s + 1 {
+            out.push(FoldingRange {
+                start_line: s,
+                start_character: None,
+                end_line: count - 1,
+                end_character: None,
+                kind: Some(FoldingRangeKind::Region),
+                collapsed_text: Some("[SKIPSTART]".into()),
+            });
+        }
     }
     out
 }
@@ -766,5 +769,30 @@ mod tests {
             .find(|f| f.kind == Some(FoldingRangeKind::Comment) && f.start_line == 4)
             .unwrap_or_else(|| panic!("缺少 EOF 注释块折叠：{folds:?}"));
         assert_eq!(eof.end_line, 5, "最后一行注释不能丢：{folds:?}");
+    }
+
+    #[test]
+    fn unclosed_skip_start_at_eof_does_not_emit_degenerate_fold() {
+        let text = "@F\nRETURN\n[SKIPSTART]";
+        let host = LangHost::without_project();
+        let index = SymbolIndex::empty();
+        let doc = Document::new(Url::parse("file:///t.erb").unwrap(), 1, "erb".into(), text.to_string());
+        let a = analyze(&host, index.user_methods(), "t.erb", text);
+        let ctx = Ctx::new(&host, &index, &doc, &a);
+        let folds = folding_ranges(&ctx);
+        assert!(
+            folds.iter().all(|f| f.collapsed_text.as_deref() != Some("[SKIPSTART]")),
+            "末行单行 SKIPSTART 不应产出 start==end 的退化折叠：{folds:?}"
+        );
+
+        let two_line = "@F\nRETURN\n[SKIPSTART]\nfoo";
+        let doc2 = Document::new(Url::parse("file:///t.erb").unwrap(), 1, "erb".into(), two_line.to_string());
+        let a2 = analyze(&host, index.user_methods(), "t.erb", two_line);
+        let ctx2 = Ctx::new(&host, &index, &doc2, &a2);
+        let folds2 = folding_ranges(&ctx2);
+        assert!(
+            folds2.iter().any(|f| f.start_line == 2 && f.end_line == 3 && f.collapsed_text.as_deref() == Some("[SKIPSTART]")),
+            "未闭合 SKIPSTART 后还有正文时仍应折叠：{folds2:?}"
+        );
     }
 }
